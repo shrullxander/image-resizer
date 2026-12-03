@@ -5,6 +5,8 @@ Usage:
     python resize.py photo.jpg --width 800
     python resize.py photos/ --max-dimension 1024 --quality 80 --out resized/
     python resize.py photo.png --height 600 --in-place
+    python resize.py photo.jpg --width 800 --format webp
+    python resize.py photo.png --width 800 --webp
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -12,7 +14,8 @@ Behaviour:
 - Images are never upscaled unless --upscale is passed.
 - Inputs are never overwritten unless --in-place is passed.
 - Non-image files in a batch folder are skipped with a warning.
-- Output format follows the input file extension.
+- Output format follows the input file extension, unless --format/--webp
+  is passed to convert (e.g. JPEG input saved as WebP).
 - JPEG/WebP use --quality (1-100, default 85). PNG output is saved with
   optimize=True (quality is ignored for PNG).
 
@@ -32,6 +35,28 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff
 
 # Formats where the quality setting applies.
 QUALITY_FORMATS = {"JPEG", "WEBP"}
+
+# User-facing names for --format, mapped to Pillow format names.
+FORMAT_NAMES = {
+    "jpg": "JPEG",
+    "jpeg": "JPEG",
+    "png": "PNG",
+    "webp": "WEBP",
+    "gif": "GIF",
+    "bmp": "BMP",
+    "tiff": "TIFF",
+    "tif": "TIFF",
+}
+
+# Canonical extension written for each output format.
+FORMAT_EXTENSIONS = {
+    "JPEG": ".jpg",
+    "PNG": ".png",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+    "BMP": ".bmp",
+    "TIFF": ".tiff",
+}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -80,11 +105,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="overwrite the input files instead of writing to --out",
     )
     parser.add_argument(
+        "--format",
+        type=str,
+        default=None,
+        choices=sorted(FORMAT_NAMES),
+        help="convert output to this format (jpg, png, webp, gif, bmp, tiff); "
+        "default: keep the input format",
+    )
+    parser.add_argument(
+        "--webp",
+        action="store_true",
+        help="shorthand for --format webp",
+    )
+    parser.add_argument(
         "--upscale",
         action="store_true",
         help="allow enlarging images smaller than the target size",
     )
     args = parser.parse_args(argv)
+
+    if args.webp and args.format is not None:
+        parser.error("--webp cannot be combined with --format (it means --format webp)")
+    if args.webp:
+        args.format = "webp"
+    # Normalise to the Pillow format name (e.g. "jpg" -> "JPEG") for later use.
+    args.output_format = FORMAT_NAMES[args.format] if args.format else None
 
     if args.width is not None and args.width <= 0:
         parser.error("--width must be a positive integer")
@@ -100,6 +145,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("give a target size: --width, --height, or --max-dimension")
     if args.in_place and args.out is not None:
         parser.error("--in-place cannot be combined with --out")
+    if args.in_place and args.output_format is not None:
+        parser.error("--in-place cannot be combined with --format/--webp: "
+                     "converting renames the file, so the original would be "
+                     "left behind. Use --out instead.")
     return args
 
 
@@ -115,8 +164,11 @@ def target_size(
         return max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
 
     # Fit inside the --width x --height box (either side may be absent).
-    box_w = args.width if args.width is not None else orig_w
-    box_h = args.height if args.height is not None else orig_h
+    # An absent side is unbounded (infinity), not the original size:
+    # defaulting it to orig_w/orig_h capped the scale at 1.0, which made
+    # --upscale a no-op whenever only one of --width/--height was given.
+    box_w = args.width if args.width is not None else float("inf")
+    box_h = args.height if args.height is not None else float("inf")
     scale = min(box_w / orig_w, box_h / orig_h)
     if scale >= 1 and not args.upscale:
         return orig_w, orig_h
@@ -133,7 +185,9 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         if (new_w, new_h) != (orig_w, orig_h):
             img = img.resize((new_w, new_h), Image.LANCZOS)
 
-        fmt = Image.registered_extensions().get(src.suffix.lower())
+        fmt = args.output_format
+        if fmt is None:
+            fmt = Image.registered_extensions().get(src.suffix.lower())
         if fmt is None:
             fmt = img.format or "PNG"
 
@@ -150,12 +204,32 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
                     img = background
                 elif img.mode != "RGB":
                     img = img.convert("RGB")
+            elif fmt == "WEBP":
+                # WebP only accepts RGB, RGBA and L; palette/grey-alpha and
+                # exotic modes must be converted first or save() fails.
+                if img.mode == "P":
+                    img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+                elif img.mode in ("LA", "PA"):
+                    img = img.convert("RGBA")
+                elif img.mode not in ("RGB", "RGBA", "L"):
+                    img = img.convert("RGB")
         elif fmt == "PNG":
             save_kwargs["optimize"] = True
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         img.save(dst, format=fmt, **save_kwargs)
         return orig_w, orig_h, new_w, new_h
+
+
+def output_name(src: Path, args: argparse.Namespace) -> str:
+    """Output file name: same name, but with the converted format's
+    extension when --format/--webp is used."""
+    if args.output_format is None:
+        return src.name
+    ext = FORMAT_EXTENSIONS[args.output_format]
+    if src.suffix.lower() == ext:
+        return src.name
+    return src.stem + ext
 
 
 def collect_images(path: Path) -> list[Path]:
@@ -218,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
 
     processed = 0
     for img_path in images:
-        dst = out_dir / img_path.name if not args.in_place else img_path
+        dst = out_dir / output_name(img_path, args) if not args.in_place else img_path
         try:
             orig_w, orig_h, new_w, new_h = process_image(img_path, dst, args)
         except Exception as exc:  # corrupt file, unreadable, etc. — keep going
@@ -230,7 +304,8 @@ def main(argv: list[str] | None = None) -> int:
         if before is not None:
             size_note = f", {before:,} -> {after:,} bytes"
         changed = " (dimensions unchanged — not upscaled)" if (new_w, new_h) == (orig_w, orig_h) else ""
-        print(f"done: {img_path.name}: {orig_w}x{orig_h} -> {new_w}x{new_h}"
+        renamed = f" -> {dst.name}" if dst.name != img_path.name else ""
+        print(f"done: {img_path.name}{renamed}: {orig_w}x{orig_h} -> {new_w}x{new_h}"
               f"{size_note}{changed}")
         processed += 1
 

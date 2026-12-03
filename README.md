@@ -48,6 +48,19 @@ Overwrite the originals in place (dangerous — use only if you mean it):
 python resize.py photo.jpg --width 800 --in-place
 ```
 
+Convert the output to WebP (same resize, smaller file):
+
+```bash
+python resize.py photo.jpg --width 800 --format webp
+python resize.py photo.png --width 800 --webp   # shorthand for --format webp
+```
+
+Convert a whole folder to WebP:
+
+```bash
+python resize.py photos/ --max-dimension 1024 --format webp --out resized/
+```
+
 ### Options
 
 | Option | Description |
@@ -56,6 +69,8 @@ python resize.py photo.jpg --width 800 --in-place
 | `--height N` | Target height in pixels |
 | `--max-dimension N` | Cap the longest side at N pixels (cannot combine with `--width`/`--height`) |
 | `--quality N` | JPEG/WebP quality, 1–100 (default: 85) |
+| `--format FMT` | Convert output to `jpg`, `png`, `webp`, `gif`, `bmp`, or `tiff` (default: keep the input format) |
+| `--webp` | Shorthand for `--format webp` (cannot combine with `--format` or `--in-place`) |
 | `--out DIR` | Output directory (default: `resized/` next to a single file, `<folder>_resized/` for a folder) |
 | `--in-place` | Overwrite the input files (cannot combine with `--out`) |
 | `--upscale` | Allow enlarging images smaller than the target (off by default) |
@@ -66,13 +81,12 @@ python resize.py photo.jpg --width 800 --in-place
 - **No upscaling by default.** An image smaller than the target is copied at its original size (re-compressed at the given quality for JPEG/WebP).
 - **Inputs are never overwritten** unless `--in-place` is passed. Pointing `--out` at the input folder is refused.
 - **Non-image files in a folder are skipped** with a warning, and processing continues.
-- **Output format follows the input extension** — a `.jpg` stays a `.jpg`, a `.png` stays a `.png`.
+- **Output format follows the input extension** — a `.jpg` stays a `.jpg`, a `.png` stays a `.png` — unless `--format`/`--webp` is passed, in which case the output file is renamed to the new extension (e.g. `photo.jpg` → `photo.webp`). `--quality` applies to WebP output the same way it does to JPEG, and transparency is preserved in WebP.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP.
 
 ## Honest limits
 
-- **No format conversion.** There is no `--format` flag; output format always matches the input. Convert with another tool first if you need that.
 - **No cropping, watermarking, or filters.** This tool only resizes and re-compresses.
 - **No recursive folder processing.** A folder is processed one level deep; subfolders are ignored.
 - **No animated GIF/WebP handling.** Animated images are processed as a single frame — the animation is lost. Don't run this on GIFs you want to keep animated.
