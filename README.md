@@ -61,6 +61,13 @@ Convert a whole folder to WebP:
 python resize.py photos/ --max-dimension 1024 --format webp --out resized/
 ```
 
+Stamp a semi-transparent text watermark on every image (bottom-right by default):
+
+```bash
+python resize.py photo.jpg --width 800 --watermark "© Simple"
+python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermark-position top-left --watermark-opacity 70 --out resized/
+```
+
 ### Options
 
 | Option | Description |
@@ -74,6 +81,9 @@ python resize.py photos/ --max-dimension 1024 --format webp --out resized/
 | `--out DIR` | Output directory (default: `resized/` next to a single file, `<folder>_resized/` for a folder) |
 | `--in-place` | Overwrite the input files (cannot combine with `--out`) |
 | `--upscale` | Allow enlarging images smaller than the target (off by default) |
+| `--watermark TEXT` | Overlay TEXT on each image, e.g. `--watermark "© Simple"` |
+| `--watermark-position POS` | Where to place the watermark: `bottom-right` (default), `bottom-left`, `top-right`, `top-left`, `center` (needs `--watermark`) |
+| `--watermark-opacity N` | Watermark text opacity, 0–100 (default: 50; needs `--watermark`) |
 
 ### Defaults worth knowing
 
@@ -84,10 +94,11 @@ python resize.py photos/ --max-dimension 1024 --format webp --out resized/
 - **Output format follows the input extension** — a `.jpg` stays a `.jpg`, a `.png` stays a `.png` — unless `--format`/`--webp` is passed, in which case the output file is renamed to the new extension (e.g. `photo.jpg` → `photo.webp`). `--quality` applies to WebP output the same way it does to JPEG, and transparency is preserved in WebP.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP.
+- **Watermark is text-only** (no image/logo watermark, no custom font file). The text is white with a thin dark outline at 50% opacity by default, the font size scales with the image width and shrinks to fit, and the image is composited as RGBA before saving — so a palette PNG watermarked and saved as PNG comes out as RGBA PNG. `--watermark-position` and `--watermark-opacity` do nothing without `--watermark`.
 
 ## Honest limits
 
-- **No cropping, watermarking, or filters.** This tool only resizes and re-compresses.
+- **No cropping or filters.** This tool only resizes, re-compresses, and (optionally) stamps a text watermark.
 - **No recursive folder processing.** A folder is processed one level deep; subfolders are ignored.
 - **No animated GIF/WebP handling.** Animated images are processed as a single frame — the animation is lost. Don't run this on GIFs you want to keep animated.
 - **Lossy re-compression.** JPEG/WebP output is re-encoded, so quality degrades slightly on every run. Keep your originals (the default behaviour does exactly that).

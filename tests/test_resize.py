@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Checks for image-resizer — run from the repo root:
+
+    python3 tests/test_resize.py
+
+Uses the fixtures in tests/input, tests/batch, tests/batch2 (regenerate
+with tests/make_test_images.py if they are missing) and builds the CMYK /
+grey-alpha fixtures it needs in a temp dir. Prints one line per check and
+a PASS/FAIL summary; exits non-zero if any check fails.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageChops
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+RESIZE = ROOT / "resize.py"
+INPUT = HERE / "input"
+BATCH = HERE / "batch"
+BATCH2 = HERE / "batch2"
+
+passed = 0
+failed = 0
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"PASS {name}")
+    else:
+        failed += 1
+        print(f"FAIL {name} {detail}")
+
+
+def run(*argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(RESIZE), *[str(a) for a in argv]],
+        capture_output=True, text=True, cwd=cwd,
+    )
+
+
+def size_of(path: Path) -> tuple[int, int]:
+    with Image.open(path) as im:
+        return im.size
+
+
+def mode_of(path: Path) -> str:
+    with Image.open(path) as im:
+        return im.mode
+
+
+def format_of(path: Path) -> str | None:
+    with Image.open(path) as im:
+        return im.format
+
+
+def pixels_differ(a: Path, b: Path) -> bool:
+    with Image.open(a) as ia, Image.open(b) as ib:
+        return ImageChops.difference(
+            ia.convert("RGB"), ib.convert("RGB")
+        ).getbbox() is not None
+
+
+def pixels_equal(a: Path, b: Path) -> bool:
+    return not pixels_differ(a, b)
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="image-resizer-checks-"))
+    try:
+        # --- regression: basic resize behaviour -------------------------
+        out = tmp / "r1"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--out", out)
+        check("resize width 800", r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600), r.stderr.strip())
+
+        out = tmp / "r2"
+        r = run(INPUT / "portrait.png", "--height", 600, "--out", out)
+        check("resize height 600", r.returncode == 0
+              and size_of(out / "portrait.png") == (400, 600), r.stderr.strip())
+
+        out = tmp / "r3"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 600,
+                "--out", out)
+        check("fit inside 800x600 box", r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600), r.stderr.strip())
+
+        out = tmp / "r4"
+        r = run(INPUT / "landscape.jpg", "--max-dimension", 1024, "--out", out)
+        check("max-dimension 1024", r.returncode == 0
+              and size_of(out / "landscape.jpg") == (1024, 768), r.stderr.strip())
+
+        out = tmp / "r5"
+        r = run(INPUT / "small.jpg", "--width", 800, "--out", out)
+        check("no upscale by default", r.returncode == 0
+              and size_of(out / "small.jpg") == (400, 400), r.stderr.strip())
+
+        out = tmp / "r6"
+        r = run(INPUT / "small.jpg", "--width", 800, "--upscale", "--out", out)
+        check("upscale with --upscale", r.returncode == 0
+              and size_of(out / "small.jpg") == (800, 800), r.stderr.strip())
+
+        out = tmp / "r7"
+        r = run(INPUT / "exif.jpg", "--width", 600, "--out", out)
+        check("EXIF orientation honoured", r.returncode == 0
+              and size_of(out / "exif.jpg") == (600, 900), r.stderr.strip())
+
+        # --- regression: format conversion ------------------------------
+        out = tmp / "r8"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "webp",
+                "--out", out)
+        check("convert to webp", r.returncode == 0
+              and (out / "landscape.webp").exists()
+              and format_of(out / "landscape.webp") == "WEBP", r.stderr.strip())
+
+        out = tmp / "r9"
+        r = run(INPUT / "portrait.png", "--width", 400, "--format", "jpg",
+                "--out", out)
+        check("RGBA png -> jpg composites alpha", r.returncode == 0
+              and mode_of(out / "portrait.jpg") == "RGB"
+              and size_of(out / "portrait.jpg") == (400, 600), r.stderr.strip())
+
+        out = tmp / "r10"
+        r = run(INPUT / "palette.gif", "--width", 350, "--format", "webp",
+                "--out", out)
+        check("palette gif -> webp", r.returncode == 0
+              and (out / "palette.webp").exists(), r.stderr.strip())
+
+        # --- regression: batch, broken file, error paths ----------------
+        out = tmp / "r11"
+        r = run(BATCH, "--max-dimension", 1024, "--out", out)
+        check("batch: 3 processed, non-image skipped", r.returncode == 0
+              and "3 image(s) processed" in r.stdout
+              and "skipped (not an image): notes.txt" in r.stdout, r.stderr.strip())
+
+        out = tmp / "r12"
+        r = run(BATCH2, "--max-dimension", 800, "--out", out)
+        check("batch with corrupt file continues", r.returncode == 0
+              and "1 image(s) processed" in r.stdout
+              and "failed: broken.jpg" in r.stderr, r.stderr.strip())
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--max-dimension", 500)
+        check("width + max-dimension rejected", r.returncode == 2)
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--out", INPUT)
+        check("--out = input folder refused", r.returncode == 2)
+
+        r = run(tmp / "does-not-exist.jpg", "--width", 800)
+        check("missing input rejected", r.returncode == 2)
+
+        # --- watermark ----------------------------------------------------
+        plain = tmp / "w-plain"
+        run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+            "--out", plain)
+        marked = tmp / "w-marked"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                "--watermark", "© Simple", "--out", marked)
+        check("watermark: output written at right size",
+              r.returncode == 0
+              and size_of(marked / "landscape.png") == (800, 600),
+              r.stderr.strip())
+        check("watermark: pixels actually change",
+              pixels_differ(plain / "landscape.png", marked / "landscape.png"))
+
+        positions = {}
+        for pos in ("bottom-right", "bottom-left", "top-right",
+                    "top-left", "center"):
+            out = tmp / f"w-{pos}"
+            r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                    "--watermark", "© Simple", "--watermark-position", pos,
+                    "--out", out)
+            positions[pos] = out / "landscape.png"
+            check(f"watermark position {pos}", r.returncode == 0
+                  and positions[pos].exists(), r.stderr.strip())
+        check("watermark: center differs from bottom-right",
+              pixels_differ(positions["center"], positions["bottom-right"]))
+        check("watermark: top-left differs from bottom-right",
+              pixels_differ(positions["top-left"], positions["bottom-right"]))
+
+        out = tmp / "w-op0"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                "--watermark", "© Simple", "--watermark-opacity", 0,
+                "--out", out)
+        check("watermark opacity 0 = no visible change",
+              r.returncode == 0
+              and pixels_equal(plain / "landscape.png", out / "landscape.png"),
+              r.stderr.strip())
+
+        out = tmp / "w-op100"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                "--watermark", "© Simple", "--watermark-opacity", 100,
+                "--out", out)
+        check("watermark opacity 100 differs from opacity 50",
+              r.returncode == 0
+              and pixels_differ(marked / "landscape.png",
+                                out / "landscape.png"), r.stderr.strip())
+
+        out = tmp / "w-webp"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "webp",
+                "--watermark", "© Simple", "--out", out)
+        check("watermark + webp conversion", r.returncode == 0
+              and (out / "landscape.webp").exists(), r.stderr.strip())
+
+        out = tmp / "w-long"
+        r = run(INPUT / "small.jpg", "--width", 400, "--format", "png",
+                "--watermark",
+                "a very long watermark that cannot fit at full size",
+                "--out", out)
+        check("watermark long text shrinks to fit small image",
+              r.returncode == 0 and (out / "small.png").exists(),
+              r.stderr.strip())
+
+        copy = tmp / "w-inplace.jpg"
+        shutil.copy(INPUT / "small.jpg", copy)
+        r = run(copy, "--width", 200, "--watermark", "© Simple", "--in-place")
+        check("watermark + --in-place", r.returncode == 0
+              and size_of(copy) == (200, 200), r.stderr.strip())
+
+        r = run(INPUT / "landscape.jpg", "--width", 800,
+                "--watermark-position", "center")
+        check("position without --watermark rejected", r.returncode == 2)
+
+        r = run(INPUT / "landscape.jpg", "--width", 800,
+                "--watermark", "x", "--watermark-opacity", 101)
+        check("opacity 101 rejected", r.returncode == 2)
+
+        # --- fix: mode conversion for png/gif/bmp -----------------------
+        cmyk = tmp / "cmyk.jpg"
+        Image.new("CMYK", (400, 300), (0, 128, 255, 0)).save(cmyk, quality=95)
+        la = tmp / "la.png"
+        Image.new("LA", (400, 300), (200, 128)).save(la)
+
+        for fmt in ("png", "gif", "bmp"):
+            out = tmp / f"f-cmyk-{fmt}"
+            r = run(cmyk, "--width", 200, "--format", fmt, "--out", out)
+            check(f"fix: CMYK jpeg -> {fmt}", r.returncode == 0
+                  and len(list(out.iterdir())) == 1, r.stderr.strip())
+        out = tmp / "f-cmyk-png-mode"
+        run(cmyk, "--width", 200, "--format", "png", "--out", out)
+        check("fix: CMYK jpeg -> png is RGB",
+              mode_of(out / "cmyk.png") == "RGB")
+
+        out = tmp / "f-la-bmp"
+        r = run(la, "--width", 200, "--format", "bmp", "--out", out)
+        check("fix: grey-alpha png -> bmp", r.returncode == 0
+              and (out / "la.bmp").exists(), r.stderr.strip())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f"\n{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

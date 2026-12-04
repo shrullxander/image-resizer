@@ -7,6 +7,7 @@ Usage:
     python resize.py photo.png --height 600 --in-place
     python resize.py photo.jpg --width 800 --format webp
     python resize.py photo.png --width 800 --webp
+    python resize.py photo.jpg --width 800 --watermark "© Simple"
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -29,7 +30,7 @@ import os
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 
@@ -57,6 +58,9 @@ FORMAT_EXTENSIONS = {
     "BMP": ".bmp",
     "TIFF": ".tiff",
 }
+
+# Valid --watermark-position values.
+WATERMARK_POSITIONS = ("bottom-right", "bottom-left", "top-right", "top-left", "center")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -122,6 +126,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="allow enlarging images smaller than the target size",
     )
+    parser.add_argument(
+        "--watermark",
+        type=str,
+        default=None,
+        help='overlay TEXT on each image, e.g. --watermark "© Simple"',
+    )
+    parser.add_argument(
+        "--watermark-position",
+        type=str,
+        default=None,
+        choices=WATERMARK_POSITIONS,
+        help="where to place the watermark text "
+        "(bottom-right, bottom-left, top-right, top-left, center; "
+        "default: bottom-right)",
+    )
+    parser.add_argument(
+        "--watermark-opacity",
+        type=int,
+        default=None,
+        help="watermark text opacity, 0-100 (default: 50)",
+    )
     args = parser.parse_args(argv)
 
     if args.webp and args.format is not None:
@@ -149,6 +174,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--in-place cannot be combined with --format/--webp: "
                      "converting renames the file, so the original would be "
                      "left behind. Use --out instead.")
+    if args.watermark is None and (
+        args.watermark_position is not None or args.watermark_opacity is not None
+    ):
+        parser.error("--watermark-position/--watermark-opacity need --watermark")
+    if args.watermark_position is None:
+        args.watermark_position = "bottom-right"
+    if args.watermark_opacity is None:
+        args.watermark_opacity = 50
+    if not 0 <= args.watermark_opacity <= 100:
+        parser.error("--watermark-opacity must be between 0 and 100")
     return args
 
 
@@ -175,6 +210,61 @@ def target_size(
     return max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
 
 
+def apply_watermark(
+    img: Image.Image, text: str, position: str = "bottom-right", opacity: int = 50
+) -> Image.Image:
+    """Overlay semi-transparent text on img. Returns an RGBA image.
+
+    Font size scales with the image width and shrinks until the text fits.
+    White text with a thin dark outline, so it stays readable on light
+    and dark backgrounds alike.
+    """
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    alpha = max(0, min(255, round(255 * opacity / 100)))
+
+    size = max(12, base.width // 25)
+    font = None
+    text_w = text_h = 0
+    left = top = 0
+    while size >= 8:
+        try:
+            font = ImageFont.load_default(size=size)
+        except TypeError:  # older Pillow: load_default() takes no size
+            font = ImageFont.load_default()
+            size = 8  # cannot shrink further; stop after this pass
+        left, top, right, bottom = draw.textbbox(
+            (0, 0), text, font=font, stroke_width=1
+        )
+        text_w, text_h = right - left, bottom - top
+        if text_w <= base.width - 20:
+            break
+        size -= 2
+
+    margin = 10
+    if position == "bottom-right":
+        x, y = base.width - text_w - margin, base.height - text_h - margin
+    elif position == "bottom-left":
+        x, y = margin, base.height - text_h - margin
+    elif position == "top-right":
+        x, y = base.width - text_w - margin, margin
+    elif position == "top-left":
+        x, y = margin, margin
+    else:  # center
+        x, y = (base.width - text_w) // 2, (base.height - text_h) // 2
+
+    draw.text(
+        (x - left, y - top),
+        text,
+        font=font,
+        fill=(255, 255, 255, alpha),
+        stroke_width=1,
+        stroke_fill=(0, 0, 0, alpha),
+    )
+    return Image.alpha_composite(base, overlay)
+
+
 def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, int, int, int]:
     """Resize/compress one image. Returns (orig_w, orig_h, new_w, new_h)."""
     with Image.open(src) as img:
@@ -184,6 +274,11 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
 
         if (new_w, new_h) != (orig_w, orig_h):
             img = img.resize((new_w, new_h), Image.LANCZOS)
+
+        if args.watermark:
+            img = apply_watermark(
+                img, args.watermark, args.watermark_position, args.watermark_opacity
+            )
 
         fmt = args.output_format
         if fmt is None:
@@ -215,6 +310,28 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
                     img = img.convert("RGB")
         elif fmt == "PNG":
             save_kwargs["optimize"] = True
+            # PNG cannot store CMYK, palette-with-alpha, or float pixels.
+            if img.mode == "CMYK":
+                img = img.convert("RGB")
+            elif img.mode == "PA":
+                img = img.convert("RGBA")
+            elif img.mode == "F":
+                img = img.convert("RGB")
+        elif fmt == "GIF":
+            # GIF cannot store CMYK or palette-with-alpha.
+            if img.mode == "CMYK":
+                img = img.convert("RGB")
+            elif img.mode == "PA":
+                img = img.convert("RGBA")
+        elif fmt == "BMP":
+            # BMP cannot store CMYK, grey-alpha, palette-with-alpha,
+            # or integer/float pixels (RGBA itself is fine).
+            if img.mode == "CMYK":
+                img = img.convert("RGB")
+            elif img.mode in ("LA", "PA"):
+                img = img.convert("RGBA")
+            elif img.mode in ("I", "I;16", "F"):
+                img = img.convert("RGB")
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         img.save(dst, format=fmt, **save_kwargs)
