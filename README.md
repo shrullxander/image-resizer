@@ -48,6 +48,12 @@ Overwrite the originals in place (dangerous — use only if you mean it):
 python resize.py photo.jpg --width 800 --in-place
 ```
 
+Never enlarge a small image, even if the target is bigger (explicit form of the default — the image is kept at its original size, but format conversion and watermarking still apply):
+
+```bash
+python resize.py photo.jpg --width 800 --no-upscale
+```
+
 Convert the output to WebP (same resize, smaller file):
 
 ```bash
@@ -81,6 +87,7 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
 | `--out DIR` | Output directory (default: `resized/` next to a single file, `<folder>_resized/` for a folder) |
 | `--in-place` | Overwrite the input files (cannot combine with `--out`) |
 | `--upscale` | Allow enlarging images smaller than the target (off by default) |
+| `--no-upscale` | Never enlarge images smaller than the target — keep them at their original size, still applying format conversion / watermark (explicit form of the default; cannot combine with `--upscale`) |
 | `--watermark TEXT` | Overlay TEXT on each image, e.g. `--watermark "© Simple"` |
 | `--watermark-position POS` | Where to place the watermark: `bottom-right` (default), `bottom-left`, `top-right`, `top-left`, `center` (needs `--watermark`) |
 | `--watermark-opacity N` | Watermark text opacity, 0–100 (default: 50; needs `--watermark`) |
@@ -88,7 +95,7 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
 ### Defaults worth knowing
 
 - **Aspect ratio is always preserved.** There is no stretch mode.
-- **No upscaling by default.** An image smaller than the target is copied at its original size (re-compressed at the given quality for JPEG/WebP).
+- **No upscaling by default.** An image smaller than the target is copied at its original size (re-compressed at the given quality for JPEG/WebP). `--no-upscale` states this explicitly; it works with `--width`, `--height`, `--width` + `--height` (fit inside the box), and `--max-dimension`, and in batch mode. Note the box case: if one side of the box is larger than the image but the other side forces a downscale, the image is still shrunk to fit — only a resize that would enlarge is blocked. `--no-upscale` cannot be combined with `--upscale`.
 - **Inputs are never overwritten** unless `--in-place` is passed. Pointing `--out` at the input folder is refused.
 - **Non-image files in a folder are skipped** with a warning, and processing continues.
 - **Output format follows the input extension** — a `.jpg` stays a `.jpg`, a `.png` stays a `.png` — unless `--format`/`--webp` is passed, in which case the output file is renamed to the new extension (e.g. `photo.jpg` → `photo.webp`). `--quality` applies to WebP output the same way it does to JPEG, and transparency is preserved in WebP.

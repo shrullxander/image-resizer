@@ -12,7 +12,10 @@ Usage:
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
   "fit inside this box", never stretch.
-- Images are never upscaled unless --upscale is passed.
+- Images are never upscaled unless --upscale is passed. --no-upscale
+  states that explicitly: the image is kept at its original size
+  whenever the requested size would enlarge it (format conversion
+  and watermarking still apply).
 - Inputs are never overwritten unless --in-place is passed.
 - Non-image files in a batch folder are skipped with a warning.
 - Output format follows the input file extension, unless --format/--webp
@@ -127,6 +130,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="allow enlarging images smaller than the target size",
     )
     parser.add_argument(
+        "--no-upscale",
+        action="store_true",
+        help="never enlarge images smaller than the target size: keep "
+        "them at their original size (format conversion and watermark "
+        "still apply). This is the default behaviour, stated explicitly; "
+        "cannot be combined with --upscale",
+    )
+    parser.add_argument(
         "--watermark",
         type=str,
         default=None,
@@ -151,6 +162,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     if args.webp and args.format is not None:
         parser.error("--webp cannot be combined with --format (it means --format webp)")
+    if args.upscale and args.no_upscale:
+        parser.error("--upscale cannot be combined with --no-upscale")
     if args.webp:
         args.format = "webp"
     # Normalise to the Pillow format name (e.g. "jpg" -> "JPEG") for later use.
@@ -187,6 +200,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _allow_upscale(args: argparse.Namespace) -> bool:
+    """True only when upscaling was requested and not explicitly refused.
+
+    --no-upscale wins over the default behaviour and is rejected in
+    combination with --upscale by parse_args, so this is a belt-and-
+    braces check for namespaces built outside parse_args too.
+    """
+    return bool(getattr(args, "upscale", False)) and not bool(
+        getattr(args, "no_upscale", False)
+    )
+
+
 def target_size(
     orig_w: int, orig_h: int, args: argparse.Namespace
 ) -> tuple[int, int]:
@@ -194,7 +219,7 @@ def target_size(
     if args.max_dimension is not None:
         longest = max(orig_w, orig_h)
         scale = args.max_dimension / longest
-        if scale >= 1 and not args.upscale:
+        if scale >= 1 and not _allow_upscale(args):
             return orig_w, orig_h
         return max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
 
@@ -205,7 +230,7 @@ def target_size(
     box_w = args.width if args.width is not None else float("inf")
     box_h = args.height if args.height is not None else float("inf")
     scale = min(box_w / orig_w, box_h / orig_h)
-    if scale >= 1 and not args.upscale:
+    if scale >= 1 and not _allow_upscale(args):
         return orig_w, orig_h
     return max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
 
@@ -269,6 +294,14 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
     """Resize/compress one image. Returns (orig_w, orig_h, new_w, new_h)."""
     with Image.open(src) as img:
         img = ImageOps.exif_transpose(img)  # honour phone/camera rotation
+        # Pillow cannot resize 16-bit grayscale ("I;16") images: resize()
+        # raises "image has wrong mode", so a 16-bit TIFF failed outright
+        # even when just keeping its own format. Normalise to 32-bit
+        # integer ("I") first — pixel values are preserved (unlike "L",
+        # which saturates them) and the per-format save branches below
+        # already handle "I".
+        if img.mode == "I;16":
+            img = img.convert("I")
         orig_w, orig_h = img.size
         new_w, new_h = target_size(orig_w, orig_h, args)
 

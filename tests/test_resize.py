@@ -108,6 +108,76 @@ def main() -> int:
         check("upscale with --upscale", r.returncode == 0
               and size_of(out / "small.jpg") == (800, 800), r.stderr.strip())
 
+        # --- new feature: --no-upscale ----------------------------------
+        out = tmp / "n1"
+        r = run(INPUT / "small.jpg", "--width", 800, "--no-upscale",
+                "--out", out)
+        check("no-upscale: width on small image keeps original size",
+              r.returncode == 0
+              and size_of(out / "small.jpg") == (400, 400), r.stderr.strip())
+
+        out = tmp / "n2"
+        r = run(INPUT / "small.jpg", "--height", 800, "--no-upscale",
+                "--out", out)
+        check("no-upscale: height on small image keeps original size",
+              r.returncode == 0
+              and size_of(out / "small.jpg") == (400, 400), r.stderr.strip())
+
+        out = tmp / "n3"
+        r = run(INPUT / "small.jpg", "--max-dimension", 1024,
+                "--no-upscale", "--out", out)
+        check("no-upscale: max-dimension on small image keeps original size",
+              r.returncode == 0
+              and size_of(out / "small.jpg") == (400, 400), r.stderr.strip())
+
+        out = tmp / "n4"
+        r = run(INPUT / "landscape.jpg", "--width", 2000, "--height", 600,
+                "--no-upscale", "--out", out)
+        check("no-upscale: box fit still shrinks when one side forces downscale",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600), r.stderr.strip())
+
+        out = tmp / "n5"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--no-upscale",
+                "--out", out)
+        check("no-upscale: downscale still works", r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600), r.stderr.strip())
+
+        out = tmp / "n6"
+        r = run(INPUT / "small.jpg", "--width", 800, "--no-upscale",
+                "--format", "webp", "--out", out)
+        check("no-upscale: format conversion still applies",
+              r.returncode == 0
+              and (out / "small.webp").exists()
+              and format_of(out / "small.webp") == "WEBP"
+              and size_of(out / "small.webp") == (400, 400), r.stderr.strip())
+
+        plain_n = tmp / "n-plain"
+        run(INPUT / "small.jpg", "--width", 800, "--no-upscale",
+            "--format", "png", "--out", plain_n)
+        marked_n = tmp / "n-marked"
+        r = run(INPUT / "small.jpg", "--width", 800, "--no-upscale",
+                "--format", "png", "--watermark", "© Simple",
+                "--out", marked_n)
+        check("no-upscale: watermark still applies at original size",
+              r.returncode == 0
+              and size_of(marked_n / "small.png") == (400, 400)
+              and pixels_differ(plain_n / "small.png",
+                                marked_n / "small.png"), r.stderr.strip())
+
+        out = tmp / "n-batch"
+        r = run(BATCH, "--width", 2000, "--no-upscale", "--out", out)
+        check("no-upscale: batch keeps original sizes",
+              r.returncode == 0
+              and "3 image(s) processed" in r.stdout
+              and size_of(out / "a.jpg") == (1600, 1200)
+              and size_of(out / "b.jpg") == (1200, 900)
+              and size_of(out / "c.png") == (600, 900), r.stderr.strip())
+
+        r = run(INPUT / "small.jpg", "--width", 800, "--upscale",
+                "--no-upscale", "--out", tmp / "n-conflict")
+        check("upscale + no-upscale rejected", r.returncode == 2)
+
         out = tmp / "r7"
         r = run(INPUT / "exif.jpg", "--width", 600, "--out", out)
         check("EXIF orientation honoured", r.returncode == 0
@@ -252,6 +322,24 @@ def main() -> int:
         r = run(la, "--width", 200, "--format", "bmp", "--out", out)
         check("fix: grey-alpha png -> bmp", r.returncode == 0
               and (out / "la.bmp").exists(), r.stderr.strip())
+
+        # --- fix: 16-bit grayscale TIFF ("I;16") -------------------------
+        # Pillow cannot resize "I;16" at all (resize() raises "image has
+        # wrong mode"), so such a TIFF failed outright, even with no
+        # format conversion. Fixture built in tmp like the CMYK one above.
+        i16 = tmp / "i16.tiff"
+        Image.new("I;16", (400, 300), 1000).save(i16)
+
+        out = tmp / "f-i16"
+        r = run(i16, "--width", 200, "--out", out)
+        check("fix: 16-bit grayscale TIFF resizes", r.returncode == 0
+              and size_of(out / "i16.tiff") == (200, 150), r.stderr.strip())
+
+        out = tmp / "f-i16-png"
+        r = run(i16, "--width", 200, "--format", "png", "--out", out)
+        check("fix: 16-bit grayscale TIFF -> png", r.returncode == 0
+              and (out / "i16.png").exists()
+              and size_of(out / "i16.png") == (200, 150), r.stderr.strip())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
