@@ -18,8 +18,16 @@ Behaviour:
   and watermarking still apply).
 - Inputs are never overwritten unless --in-place is passed.
 - Non-image files in a batch folder are skipped with a warning.
+- A folder is processed one level deep by default; --recursive also
+  processes subfolders, mirroring the folder structure in the output
+  directory.
 - Output format follows the input file extension, unless --format/--webp
-  is passed to convert (e.g. JPEG input saved as WebP).
+  is passed to convert (e.g. JPEG input saved as WebP). When two inputs
+  would land on the same output name in one run (e.g. a.jpg and a.png
+  both converting to a.webp), the later one is renamed with a numeric
+  suffix (a-1.webp) instead of silently overwriting the first — a
+  pre-existing file in the output folder is still overwritten on a
+  re-run, so repeat runs stay idempotent.
 - JPEG/WebP use --quality (1-100, default 85). PNG output is saved with
   optimize=True (quality is ignored for PNG).
 
@@ -110,6 +118,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--in-place",
         action="store_true",
         help="overwrite the input files instead of writing to --out",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="with a folder input, also process images in subfolders "
+        "(the output directory mirrors the folder structure); "
+        "without it, only the top level is processed",
     )
     parser.add_argument(
         "--format",
@@ -382,14 +397,61 @@ def output_name(src: Path, args: argparse.Namespace) -> str:
     return src.stem + ext
 
 
-def collect_images(path: Path) -> list[Path]:
-    """All supported image files under path (single file, or folder, non-recursive)."""
+def collect_images(path: Path, recursive: bool = False) -> list[Path]:
+    """All supported image files under path.
+
+    A single file returns just itself; a folder returns its images —
+    top level only by default, or at every depth with --recursive
+    (sorted, so batch order is deterministic).
+    """
     if path.is_file():
         return [path]
+    if recursive:
+        return sorted(
+            p for p in path.rglob("*")
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+        )
     return sorted(
         p for p in path.iterdir()
         if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
     )
+
+
+def output_path(src: Path, img_path: Path, out_dir: Path,
+                args: argparse.Namespace) -> Path:
+    """Output path for one image: same name (or the converted format's
+    extension), preserving the input's subfolder structure — a folder
+    input's sub/foo.jpg lands in <out>/sub/foo.jpg, so same-named files
+    in different subfolders never collide. A single-file input or a
+    flat batch just lands directly in the output directory."""
+    name = output_name(img_path, args)
+    if src.is_dir():
+        rel = img_path.relative_to(src)
+        return out_dir / rel.parent / name
+    return out_dir / name
+
+
+def unique_output_path(dst: Path, claimed: set[Path]) -> Path:
+    """Return dst, or a suffixed variant if dst is already claimed by an
+    earlier file in this run.
+
+    Two inputs can map to one output name when converting formats
+    (a.jpg and a.png both become a.webp); the second used to silently
+    overwrite the first, so the run reported "2 image(s) processed"
+    while only one output survived. Now it becomes a-1.webp instead.
+    Only this run's claims count: a pre-existing file in the output
+    folder is still overwritten, so re-running the same command stays
+    idempotent instead of spawning a-1.webp, a-2.webp, ...
+    """
+    if dst not in claimed:
+        return dst
+    stem, suffix = dst.stem, dst.suffix
+    n = 1
+    while True:
+        candidate = dst.with_name(f"{stem}-{n}{suffix}")
+        if candidate not in claimed:
+            return candidate
+        n += 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -403,6 +465,11 @@ def main(argv: list[str] | None = None) -> int:
     if src.is_file() and src.suffix.lower() not in SUPPORTED_EXTENSIONS:
         print(f"error: not a supported image file: {src}", file=sys.stderr)
         print(f"supported extensions: {', '.join(sorted(SUPPORTED_EXTENSIONS))}",
+              file=sys.stderr)
+        return 2
+
+    if args.recursive and src.is_file():
+        print("error: --recursive needs a folder input, not a single file",
               file=sys.stderr)
         return 2
 
@@ -424,13 +491,20 @@ def main(argv: list[str] | None = None) -> int:
     else:
         out_dir = src.parent / "resized" if src.is_file() else src.parent / f"{src.name}_resized"
 
-    images = collect_images(src)
+    images = collect_images(src, recursive=args.recursive)
 
     if src.is_dir():
-        skipped = sorted(
-            p.name for p in src.iterdir()
-            if p.is_file() and p.suffix.lower() not in SUPPORTED_EXTENSIONS
-        )
+        if args.recursive:
+            skipped = sorted(
+                str(p.relative_to(src)) for p in src.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() not in SUPPORTED_EXTENSIONS
+            )
+        else:
+            skipped = sorted(
+                p.name for p in src.iterdir()
+                if p.is_file() and p.suffix.lower() not in SUPPORTED_EXTENSIONS
+            )
         for name in skipped:
             print(f"skipped (not an image): {name}")
     else:
@@ -441,8 +515,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     processed = 0
+    # Output paths claimed by earlier files in this run, so two inputs
+    # mapping to one output name (a.jpg + a.png -> a.webp) cannot
+    # silently overwrite each other.
+    claimed: set[Path] = set()
     for img_path in images:
-        dst = out_dir / output_name(img_path, args) if not args.in_place else img_path
+        if args.in_place:
+            dst = img_path
+        else:
+            dst = output_path(src, img_path, out_dir, args)
+            dst = unique_output_path(dst, claimed)
+            claimed.add(dst)
         try:
             orig_w, orig_h, new_w, new_h = process_image(img_path, dst, args)
         except Exception as exc:  # corrupt file, unreadable, etc. — keep going

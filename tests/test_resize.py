@@ -340,6 +340,65 @@ def main() -> int:
         check("fix: 16-bit grayscale TIFF -> png", r.returncode == 0
               and (out / "i16.png").exists()
               and size_of(out / "i16.png") == (200, 150), r.stderr.strip())
+
+        # --- new feature: --recursive -----------------------------------
+        # Nested folder: same-named files in different subfolders must
+        # both survive (output mirrors the folder structure), and
+        # non-images at any depth are skipped.
+        nested_in = tmp / "nested-in"
+        (nested_in / "sub1").mkdir(parents=True)
+        (nested_in / "sub2").mkdir(parents=True)
+        Image.new("RGB", (200, 100), "red").save(nested_in / "sub1" / "same.jpg")
+        Image.new("RGB", (200, 100), "blue").save(nested_in / "sub2" / "same.jpg")
+        Image.new("RGB", (200, 100), "green").save(nested_in / "top.jpg")
+        (nested_in / "sub1" / "notes.txt").write_text("not an image")
+
+        out = tmp / "rec-out"
+        r = run(nested_in, "--width", 100, "--recursive", "--out", out)
+        check("recursive: nested files processed, structure mirrored",
+              r.returncode == 0
+              and "3 image(s) processed" in r.stdout
+              and size_of(out / "sub1" / "same.jpg") == (100, 50)
+              and size_of(out / "sub2" / "same.jpg") == (100, 50)
+              and size_of(out / "top.jpg") == (100, 50)
+              and "skipped (not an image): sub1/notes.txt" in r.stdout,
+              r.stderr.strip())
+        check("recursive: same-named files in different folders differ",
+              pixels_differ(out / "sub1" / "same.jpg",
+                            out / "sub2" / "same.jpg"))
+
+        out = tmp / "flat-out"
+        r = run(nested_in, "--width", 100, "--out", out)
+        check("non-recursive: subfolders ignored",
+              r.returncode == 0
+              and "1 image(s) processed" in r.stdout
+              and size_of(out / "top.jpg") == (100, 50)
+              and not (out / "sub1").exists(), r.stderr.strip())
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--recursive")
+        check("recursive with a single file rejected", r.returncode == 2)
+
+        # --- fix: same output name in one batch run ---------------------
+        # a.jpg (red) and a.png (blue) both convert to a.webp: before
+        # the fix the second silently overwrote the first, and the run
+        # still reported "2 image(s) processed" with only one file.
+        collide_in = tmp / "collide-in"
+        collide_in.mkdir()
+        Image.new("RGB", (100, 100), "red").save(collide_in / "a.jpg")
+        Image.new("RGB", (100, 100), "blue").save(collide_in / "a.png")
+        out = tmp / "collide-out"
+        r = run(collide_in, "--width", 50, "--format", "webp", "--out", out)
+        check("fix: format-conversion name collision renames, keeps both",
+              r.returncode == 0
+              and "2 image(s) processed" in r.stdout
+              and (out / "a.webp").exists()
+              and (out / "a-1.webp").exists(), r.stderr.strip())
+        with Image.open(out / "a.webp") as im:
+            first_is_red = im.convert("RGB").getpixel((0, 0))[0] > 200
+        with Image.open(out / "a-1.webp") as im:
+            second_is_blue = im.convert("RGB").getpixel((0, 0))[2] > 200
+        check("fix: collision outputs keep their own pixels",
+              first_is_red and second_is_blue)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -42,6 +42,13 @@ Cap the longest side at 1024 px, lower quality, write to a chosen folder:
 python resize.py photos/ --max-dimension 1024 --quality 80 --out resized/
 ```
 
+Resize a whole folder, including subfolders (output mirrors the folder
+structure):
+
+```bash
+python resize.py photos/ --max-dimension 1024 --recursive --out resized/
+```
+
 Overwrite the originals in place (dangerous — use only if you mean it):
 
 ```bash
@@ -86,6 +93,7 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
 | `--webp` | Shorthand for `--format webp` (cannot combine with `--format` or `--in-place`) |
 | `--out DIR` | Output directory (default: `resized/` next to a single file, `<folder>_resized/` for a folder) |
 | `--in-place` | Overwrite the input files (cannot combine with `--out`) |
+| `--recursive` | With a folder input, also process images in subfolders — the output directory mirrors the folder structure (needs a folder, not a single file) |
 | `--upscale` | Allow enlarging images smaller than the target (off by default) |
 | `--no-upscale` | Never enlarge images smaller than the target — keep them at their original size, still applying format conversion / watermark (explicit form of the default; cannot combine with `--upscale`) |
 | `--watermark TEXT` | Overlay TEXT on each image, e.g. `--watermark "© Simple"` |
@@ -99,6 +107,11 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
 - **Inputs are never overwritten** unless `--in-place` is passed. Pointing `--out` at the input folder is refused.
 - **Non-image files in a folder are skipped** with a warning, and processing continues.
 - **Output format follows the input extension** — a `.jpg` stays a `.jpg`, a `.png` stays a `.png` — unless `--format`/`--webp` is passed, in which case the output file is renamed to the new extension (e.g. `photo.jpg` → `photo.webp`). `--quality` applies to WebP output the same way it does to JPEG, and transparency is preserved in WebP.
+- **Output name collisions are renamed, not overwritten.** If two inputs
+  would land on the same output file in one run (e.g. `a.jpg` and `a.png`
+  both converting to `a.webp`), the later one becomes `a-1.webp`. A
+  pre-existing file in the output folder is still overwritten on a
+  re-run, so repeat runs stay idempotent.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP.
 - **Watermark is text-only** (no image/logo watermark, no custom font file). The text is white with a thin dark outline at 50% opacity by default, the font size scales with the image width and shrinks to fit, and the image is composited as RGBA before saving — so a palette PNG watermarked and saved as PNG comes out as RGBA PNG. `--watermark-position` and `--watermark-opacity` do nothing without `--watermark`.
@@ -106,7 +119,9 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
 ## Honest limits
 
 - **No cropping or filters.** This tool only resizes, re-compresses, and (optionally) stamps a text watermark.
-- **No recursive folder processing.** A folder is processed one level deep; subfolders are ignored.
+- **Folders are processed recursively only with `--recursive`.** Without
+  it, a folder is processed one level deep and subfolders are ignored.
+  With it, the output directory mirrors the input's folder structure.
 - **No animated GIF/WebP handling.** Animated images are processed as a single frame — the animation is lost. Don't run this on GIFs you want to keep animated.
 - **Lossy re-compression.** JPEG/WebP output is re-encoded, so quality degrades slightly on every run. Keep your originals (the default behaviour does exactly that).
 - **PNG compression is modest.** PNG is lossless, so `--quality` does nothing for PNG and the size reduction is small compared with JPEG.
