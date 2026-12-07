@@ -81,6 +81,13 @@ python resize.py photo.jpg --width 800 --watermark "© Simple"
 python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermark-position top-left --watermark-opacity 70 --out resized/
 ```
 
+Rotate a sideways photo 90° clockwise before resizing (rotation happens
+first, so `--width`/`--height` apply to the rotated dimensions):
+
+```bash
+python resize.py photo.jpg --width 800 --rotate 90
+```
+
 ### Options
 
 | Option | Description |
@@ -99,6 +106,7 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
 | `--watermark TEXT` | Overlay TEXT on each image, e.g. `--watermark "© Simple"` |
 | `--watermark-position POS` | Where to place the watermark: `bottom-right` (default), `bottom-left`, `top-right`, `top-left`, `center` (needs `--watermark`) |
 | `--watermark-opacity N` | Watermark text opacity, 0–100 (default: 50; needs `--watermark`) |
+| `--rotate N` | Rotate clockwise by N degrees before resizing (any integer; negative = counter-clockwise; 90/180/270 are exact, other angles resample bicubic with the canvas expanded) |
 
 ### Defaults worth knowing
 
@@ -113,12 +121,13 @@ python resize.py photos/ --max-dimension 1024 --watermark "© Simple" --watermar
   pre-existing file in the output folder is still overwritten on a
   re-run, so repeat runs stay idempotent.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
+- **Rotation happens before resizing.** `--rotate 90` turns a 1600×1200 photo into 1200×1600 first, so `--width 800` then gives 800×1067. Multiples of 90° are exact; other angles are resampled bicubic with the canvas expanded to fit (corners come out black).
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP.
 - **Watermark is text-only** (no image/logo watermark, no custom font file). The text is white with a thin dark outline at 50% opacity by default, the font size scales with the image width and shrinks to fit, and the image is composited as RGBA before saving — so a palette PNG watermarked and saved as PNG comes out as RGBA PNG. `--watermark-position` and `--watermark-opacity` do nothing without `--watermark`.
 
 ## Honest limits
 
-- **No cropping or filters.** This tool only resizes, re-compresses, and (optionally) stamps a text watermark.
+- **No cropping or filters.** This tool only resizes, re-compresses, rotates, and (optionally) stamps a text watermark.
 - **Folders are processed recursively only with `--recursive`.** Without
   it, a folder is processed one level deep and subfolders are ignored.
   With it, the output directory mirrors the input's folder structure.

@@ -8,6 +8,7 @@ Usage:
     python resize.py photo.jpg --width 800 --format webp
     python resize.py photo.png --width 800 --webp
     python resize.py photo.jpg --width 800 --watermark "© Simple"
+    python resize.py photo.jpg --width 800 --rotate 90
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -30,6 +31,10 @@ Behaviour:
   re-run, so repeat runs stay idempotent.
 - JPEG/WebP use --quality (1-100, default 85). PNG output is saved with
   optimize=True (quality is ignored for PNG).
+- --rotate turns the image clockwise by the given degrees before
+  resizing, so --width/--height apply to the rotated dimensions.
+  Multiples of 90° are exact (no resampling); other angles are
+  resampled bicubic with the canvas expanded to fit, corners black.
 
 Requires Python 3.10+ and Pillow (see requirements.txt).
 """
@@ -157,6 +162,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help='overlay TEXT on each image, e.g. --watermark "© Simple"',
+    )
+    parser.add_argument(
+        "--rotate",
+        type=int,
+        default=0,
+        help="rotate clockwise by this many degrees before resizing "
+        "(e.g. 90, 180, 270; any integer, negative = counter-clockwise; "
+        "multiples of 90 are exact, other angles resample bicubic)",
     )
     parser.add_argument(
         "--watermark-position",
@@ -305,6 +318,26 @@ def apply_watermark(
     return Image.alpha_composite(base, overlay)
 
 
+def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
+    """Rotate img clockwise by degrees.
+
+    Multiples of 90° use transpose (exact, no resampling); any other
+    angle uses rotate() with the canvas expanded to fit, resampled
+    bicubic — corners come out black. 0 (or a multiple of 360) is a
+    no-op. Negative degrees rotate counter-clockwise.
+    """
+    deg = degrees % 360
+    if deg == 0:
+        return img
+    if deg == 90:
+        return img.transpose(Image.ROTATE_270)  # Pillow ROTATE_90 is CCW
+    if deg == 180:
+        return img.transpose(Image.ROTATE_180)
+    if deg == 270:
+        return img.transpose(Image.ROTATE_90)
+    return img.rotate(-deg, expand=True, resample=Image.BICUBIC)
+
+
 def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, int, int, int]:
     """Resize/compress one image. Returns (orig_w, orig_h, new_w, new_h)."""
     with Image.open(src) as img:
@@ -317,6 +350,10 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         # already handle "I".
         if img.mode == "I;16":
             img = img.convert("I")
+        # Rotate before measuring: --width/--height apply to the rotated
+        # dimensions (a 1600x1200 photo rotated 90° is 1200x1600).
+        if getattr(args, "rotate", 0):
+            img = rotate_image(img, args.rotate)
         orig_w, orig_h = img.size
         new_w, new_h = target_size(orig_w, orig_h, args)
 
@@ -340,6 +377,13 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
             # JPEG has no alpha channel; composite transparency onto white.
             # WebP supports alpha, so it is left untouched.
             if fmt == "JPEG":
+                # A palette image carrying transparency ("P" with a
+                # transparency entry) used to be converted straight to
+                # RGB, which turned its transparent pixels black —
+                # unlike RGBA/LA/PA inputs, which composite onto white
+                # below. Go through RGBA first so it composites too.
+                if img.mode == "P" and "transparency" in img.info:
+                    img = img.convert("RGBA")
                 if img.mode in ("RGBA", "LA", "PA"):
                     background = Image.new("RGB", img.size, (255, 255, 255))
                     alpha = img.convert("RGBA").split()[3]

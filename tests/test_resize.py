@@ -378,6 +378,95 @@ def main() -> int:
         r = run(INPUT / "landscape.jpg", "--width", 800, "--recursive")
         check("recursive with a single file rejected", r.returncode == 2)
 
+        # --- new feature: --rotate --------------------------------------
+        # landscape.jpg is 1600x1200; rotated 90° it is 1200x1600, so
+        # --width 800 after rotation gives (800, 1067), not (800, 600).
+        out = tmp / "rot90"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", 90,
+                "--out", out)
+        check("rotate 90: dimensions swap, width applies after rotation",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 1067),
+              r.stderr.strip())
+
+        out = tmp / "rot270"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", 270,
+                "--out", out)
+        check("rotate 270: dimensions swap too",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 1067),
+              r.stderr.strip())
+
+        out = tmp / "rot-90"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", -90,
+                "--out", out)
+        check("rotate -90 equals rotate 270",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 1067),
+              r.stderr.strip())
+
+        check("rotate 90 vs 270 are different images",
+              pixels_differ(tmp / "rot90" / "landscape.jpg",
+                            tmp / "rot270" / "landscape.jpg"))
+
+        out = tmp / "rot180"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", 180,
+                "--out", out)
+        check("rotate 180: dimensions unchanged",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600),
+              r.stderr.strip())
+
+        out = tmp / "rot360"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", 360,
+                "--out", out)
+        check("rotate 360: no-op",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600),
+              r.stderr.strip())
+
+        out = tmp / "rot45"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", 45,
+                "--out", out)
+        check("rotate 45: arbitrary angle resamples with expanded canvas",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 800),
+              r.stderr.strip())
+
+        out = tmp / "rot-max"
+        r = run(INPUT / "landscape.jpg", "--max-dimension", 1024,
+                "--rotate", 90, "--out", out)
+        check("rotate 90 + max-dimension applies to rotated size",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (768, 1024),
+              r.stderr.strip())
+
+        # --- fix: palette PNG with transparency -> JPEG -----------------
+        # Transparent palette pixels used to come out black in JPEG
+        # (P was converted straight to RGB); RGBA/LA/PA inputs already
+        # composite onto white. Fixture built in tmp like the CMYK one.
+        pal = tmp / "pal.png"
+        pal_im = Image.new("P", (200, 100))
+        pal_im.putpalette([0, 0, 0, 255, 0, 0] + [0, 0, 0] * 254)
+        pal_px = pal_im.load()
+        for y in range(100):
+            for x in range(200):
+                pal_px[x, y] = 0 if x < 100 else 1
+        pal_im.info["transparency"] = 0
+        pal_im.save(pal)
+
+        out = tmp / "f-pal-jpg"
+        r = run(pal, "--width", 100, "--format", "jpg", "--out", out)
+        with Image.open(out / "pal.jpg") as jim:
+            corner = jim.convert("RGB").getpixel((5, 5))
+            red_area = jim.convert("RGB").getpixel((95, 5))
+        check("fix: palette transparency -> jpg composites onto white",
+              r.returncode == 0 and all(c > 200 for c in corner),
+              f"corner={corner}")
+        check("fix: palette transparency -> jpg keeps opaque pixels red",
+              red_area[0] > 200 and red_area[1] < 50 and red_area[2] < 50,
+              f"red_area={red_area}")
+
         # --- fix: same output name in one batch run ---------------------
         # a.jpg (red) and a.png (blue) both convert to a.webp: before
         # the fix the second silently overwrote the first, and the run
