@@ -488,6 +488,86 @@ def main() -> int:
             second_is_blue = im.convert("RGB").getpixel((0, 0))[2] > 200
         check("fix: collision outputs keep their own pixels",
               first_is_red and second_is_blue)
+
+        # --- new feature: --grayscale -----------------------------------
+        out = tmp / "g1"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                "--grayscale", "--out", out)
+        with Image.open(out / "landscape.png") as gim:
+            grey_px = gim.convert("RGB").getpixel((400, 300))
+        check("grayscale: png output is mode L with grey pixels",
+              r.returncode == 0
+              and mode_of(out / "landscape.png") == "L"
+              and grey_px[0] == grey_px[1] == grey_px[2],
+              f"px={grey_px} {r.stderr.strip()}")
+
+        out = tmp / "g2"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--grayscale",
+                "--out", out)
+        with Image.open(out / "landscape.jpg") as jim:
+            jpg_px = jim.convert("RGB").getpixel((400, 300))
+        check("grayscale: jpeg pixels are (near-)grey",
+              r.returncode == 0 and max(jpg_px) - min(jpg_px) <= 2,
+              f"px={jpg_px} {r.stderr.strip()}")
+
+        out = tmp / "g3"
+        r = run(INPUT / "portrait.png", "--width", 400, "--format", "webp",
+                "--grayscale", "--out", out)
+        check("grayscale + webp conversion",
+              r.returncode == 0 and (out / "portrait.webp").exists()
+              and size_of(out / "portrait.webp") == (400, 600),
+              r.stderr.strip())
+
+        # RGBA input keeps its alpha channel as LA.
+        rgba_in = tmp / "g-rgba.png"
+        Image.new("RGBA", (400, 300), (255, 0, 0, 128)).save(rgba_in)
+        out = tmp / "g4"
+        r = run(rgba_in, "--width", 200, "--format", "png",
+                "--grayscale", "--out", out)
+        with Image.open(out / "g-rgba.png") as gim:
+            gmode, galpha = gim.mode, gim.convert("RGBA").getpixel((10, 10))[3]
+        check("grayscale: RGBA keeps alpha (LA)",
+              r.returncode == 0 and gmode == "LA" and galpha == 128,
+              f"mode={gmode} alpha={galpha} {r.stderr.strip()}")
+
+        out = tmp / "g5"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                "--grayscale", "--watermark", "© Simple", "--out", out)
+        check("grayscale + watermark",
+              r.returncode == 0 and (out / "landscape.png").exists()
+              and pixels_differ(plain / "landscape.png",
+                                out / "landscape.png"), r.stderr.strip())
+
+        out = tmp / "g6"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--rotate", 90,
+                "--grayscale", "--out", out)
+        check("grayscale + rotate 90",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 1067)
+              and mode_of(out / "landscape.jpg") == "RGB", r.stderr.strip())
+
+        # --- fix: --out inside the input folder with --recursive --------
+        # Before the fix the second run re-ingested its own outputs:
+        # 4 images "processed", outputs re-compressed, and a nested
+        # resized/resized/ folder created.
+        fix_in = tmp / "fix-in"
+        fix_in.mkdir()
+        Image.new("RGB", (800, 600), "red").save(fix_in / "a.jpg")
+        Image.new("RGB", (800, 600), "blue").save(fix_in / "b.jpg")
+        fix_out = fix_in / "resized"
+        r = run(fix_in, "--width", 400, "--recursive", "--out", fix_out)
+        check("fix: first recursive run with --out inside input",
+              r.returncode == 0 and "2 image(s) processed" in r.stdout,
+              r.stderr.strip())
+        # A stray non-image inside the output folder must not be
+        # reported as skipped either.
+        (fix_out / "notes.txt").write_text("not an image")
+        r = run(fix_in, "--width", 400, "--recursive", "--out", fix_out)
+        check("fix: repeat run does not re-ingest its own outputs",
+              r.returncode == 0
+              and "2 image(s) processed" in r.stdout
+              and "resized/notes.txt" not in r.stdout
+              and not (fix_out / "resized").exists(), r.stderr.strip())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

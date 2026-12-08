@@ -9,6 +9,7 @@ Usage:
     python resize.py photo.png --width 800 --webp
     python resize.py photo.jpg --width 800 --watermark "© Simple"
     python resize.py photo.jpg --width 800 --rotate 90
+    python resize.py photo.jpg --width 800 --grayscale
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -35,6 +36,11 @@ Behaviour:
   resizing, so --width/--height apply to the rotated dimensions.
   Multiples of 90° are exact (no resampling); other angles are
   resampled bicubic with the canvas expanded to fit, corners black.
+- --grayscale converts the output to grayscale (luminance only);
+  transparency is preserved for images that have an alpha channel.
+- With a folder input, an --out directory inside the input folder is
+  excluded from the inputs, so repeat --recursive runs never
+  re-process their own outputs.
 
 Requires Python 3.10+ and Pillow (see requirements.txt).
 """
@@ -170,6 +176,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="rotate clockwise by this many degrees before resizing "
         "(e.g. 90, 180, 270; any integer, negative = counter-clockwise; "
         "multiples of 90 are exact, other angles resample bicubic)",
+    )
+    parser.add_argument(
+        "--grayscale",
+        action="store_true",
+        help="convert the output to grayscale (luminance only; "
+        "transparency is preserved for images that have it)",
     )
     parser.add_argument(
         "--watermark-position",
@@ -338,6 +350,21 @@ def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
     return img.rotate(-deg, expand=True, resample=Image.BICUBIC)
 
 
+def to_grayscale(img: Image.Image) -> Image.Image:
+    """Convert img to grayscale, preserving transparency if present.
+
+    Images with an alpha channel become "LA" (luminance + alpha) so a
+    transparent PNG stays transparent; everything else becomes "L".
+    """
+    if img.mode in ("RGBA", "LA", "PA") or (
+        img.mode == "P" and "transparency" in img.info
+    ):
+        return img.convert("LA")
+    if img.mode == "L":
+        return img
+    return img.convert("L")
+
+
 def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, int, int, int]:
     """Resize/compress one image. Returns (orig_w, orig_h, new_w, new_h)."""
     with Image.open(src) as img:
@@ -359,6 +386,9 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
 
         if (new_w, new_h) != (orig_w, orig_h):
             img = img.resize((new_w, new_h), Image.LANCZOS)
+
+        if getattr(args, "grayscale", False):
+            img = to_grayscale(img)
 
         if args.watermark:
             img = apply_watermark(
@@ -537,12 +567,27 @@ def main(argv: list[str] | None = None) -> int:
 
     images = collect_images(src, recursive=args.recursive)
 
+    # Fix: when --out sits inside the input folder (e.g. --out
+    # photos/resized with --recursive), the previous run's outputs were
+    # collected as inputs again — re-compressed on every run, counted
+    # twice, and nested into resized/resized/. Exclude the output tree
+    # from the inputs (never for --in-place, where the output directory
+    # is the input folder itself).
+    out_resolved = None
+    if src.is_dir() and not args.in_place:
+        out_resolved = out_dir.resolve()
+        images = [p for p in images if out_resolved not in p.resolve().parents]
+
     if src.is_dir():
+        def _inside_out(p: Path) -> bool:
+            return out_resolved is not None and out_resolved in p.resolve().parents
+
         if args.recursive:
             skipped = sorted(
                 str(p.relative_to(src)) for p in src.rglob("*")
                 if p.is_file()
                 and p.suffix.lower() not in SUPPORTED_EXTENSIONS
+                and not _inside_out(p)
             )
         else:
             skipped = sorted(
