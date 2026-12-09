@@ -10,10 +10,13 @@ Usage:
     python resize.py photo.jpg --width 800 --watermark "© Simple"
     python resize.py photo.jpg --width 800 --rotate 90
     python resize.py photo.jpg --width 800 --grayscale
+    python resize.py photo.jpg --width 800 --height 800 --crop
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
-  "fit inside this box", never stretch.
+  "fit inside this box", never stretch — unless --crop is passed, which
+  center-crops to the --width x --height aspect ratio first, so the
+  output is exactly that size.
 - Images are never upscaled unless --upscale is passed. --no-upscale
   states that explicitly: the image is kept at its original size
   whenever the requested size would enlarge it (format conversion
@@ -38,6 +41,13 @@ Behaviour:
   resampled bicubic with the canvas expanded to fit, corners black.
 - --grayscale converts the output to grayscale (luminance only);
   transparency is preserved for images that have an alpha channel.
+  It stays grayscale when combined with --watermark: the watermark
+  is composited first and the result is converted back to L (or LA
+  when the image has transparency).
+- --crop center-crops the image to the --width x --height aspect
+  ratio (after rotation, before resizing), so the output is exactly
+  --width x --height. Without --upscale, a target larger than the
+  cropped image keeps the cropped size instead of enlarging it.
 - With a folder input, an --out directory inside the input folder is
   excluded from the inputs, so repeat --recursive runs never
   re-process their own outputs.
@@ -184,6 +194,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "transparency is preserved for images that have it)",
     )
     parser.add_argument(
+        "--crop",
+        action="store_true",
+        help="center-crop to the --width x --height aspect ratio before "
+        "resizing, so the output is exactly --width x --height "
+        "(needs both --width and --height)",
+    )
+    parser.add_argument(
         "--watermark-position",
         type=str,
         default=None,
@@ -219,6 +236,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--quality must be between 1 and 100")
     if args.max_dimension is not None and (args.width is not None or args.height is not None):
         parser.error("--max-dimension cannot be combined with --width/--height")
+    if args.crop and (args.width is None or args.height is None):
+        parser.error("--crop needs both --width and --height "
+                     "(it crops to their aspect ratio)")
     if args.width is None and args.height is None and args.max_dimension is None:
         parser.error("give a target size: --width, --height, or --max-dimension")
     if args.in_place and args.out is not None:
@@ -350,6 +370,30 @@ def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
     return img.rotate(-deg, expand=True, resample=Image.BICUBIC)
 
 
+def center_crop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Center-crop img to the target_w x target_h aspect ratio.
+
+    The longer side is trimmed equally on both sides; the shorter side
+    is untouched. If the image already has the target aspect ratio
+    this is a no-op. Cropping to the aspect (not to exact pixels)
+    leaves the resize step in charge of the final size, so the
+    no-upscale rule still applies: a cropped image smaller than the
+    target is kept at its cropped size unless --upscale is passed.
+    """
+    w, h = img.size
+    target_aspect = target_w / target_h
+    aspect = w / h
+    if aspect > target_aspect:
+        new_w = max(1, round(h * target_aspect))
+        left = (w - new_w) // 2
+        return img.crop((left, 0, left + new_w, h))
+    if aspect < target_aspect:
+        new_h = max(1, round(w / target_aspect))
+        top = (h - new_h) // 2
+        return img.crop((0, top, w, top + new_h))
+    return img
+
+
 def to_grayscale(img: Image.Image) -> Image.Image:
     """Convert img to grayscale, preserving transparency if present.
 
@@ -381,19 +425,31 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         # dimensions (a 1600x1200 photo rotated 90° is 1200x1600).
         if getattr(args, "rotate", 0):
             img = rotate_image(img, args.rotate)
+        # Crop after rotation, before resizing: --width/--height describe
+        # the cropped image, so the output ends up exactly that size.
+        if getattr(args, "crop", False):
+            img = center_crop(img, args.width, args.height)
         orig_w, orig_h = img.size
         new_w, new_h = target_size(orig_w, orig_h, args)
 
         if (new_w, new_h) != (orig_w, orig_h):
             img = img.resize((new_w, new_h), Image.LANCZOS)
 
+        grayscale_alpha = False
         if getattr(args, "grayscale", False):
             img = to_grayscale(img)
+            grayscale_alpha = img.mode == "LA"
 
         if args.watermark:
             img = apply_watermark(
                 img, args.watermark, args.watermark_position, args.watermark_opacity
             )
+            if getattr(args, "grayscale", False):
+                # apply_watermark() returns RGBA, which undid the
+                # grayscale conversion above — a grayscale image came
+                # out as an RGBA PNG. Convert back, keeping LA when
+                # the greyscale image had transparency.
+                img = img.convert("LA" if grayscale_alpha else "L")
 
         fmt = args.output_format
         if fmt is None:

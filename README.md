@@ -95,6 +95,13 @@ that have it):
 python resize.py photo.jpg --width 800 --grayscale
 ```
 
+Center-crop a landscape photo to an exact square (the sides are
+trimmed equally, so the middle of the photo survives):
+
+```bash
+python resize.py photo.jpg --width 800 --height 800 --crop
+```
+
 ### Options
 
 | Option | Description |
@@ -115,6 +122,7 @@ python resize.py photo.jpg --width 800 --grayscale
 | `--watermark-opacity N` | Watermark text opacity, 0–100 (default: 50; needs `--watermark`) |
 | `--rotate N` | Rotate clockwise by N degrees before resizing (any integer; negative = counter-clockwise; 90/180/270 are exact, other angles resample bicubic with the canvas expanded) |
 | `--grayscale` | Convert the output to grayscale (luminance only; transparency is preserved) |
+| `--crop` | Center-crop to the `--width` × `--height` aspect ratio before resizing, so the output is exactly `--width` × `--height` (needs both `--width` and `--height`) |
 
 ### Defaults worth knowing
 
@@ -130,14 +138,15 @@ python resize.py photo.jpg --width 800 --grayscale
   re-run, so repeat runs stay idempotent.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
 - **Rotation happens before resizing.** `--rotate 90` turns a 1600×1200 photo into 1200×1600 first, so `--width 800` then gives 800×1067. Multiples of 90° are exact; other angles are resampled bicubic with the canvas expanded to fit (corners come out black).
-- **Grayscale is luminance-only.** `--grayscale` converts to mode `L`, or `LA` when the image has transparency, so a transparent PNG stays transparent. It composes with `--rotate`, `--watermark`, and `--format`.
+- **Grayscale is luminance-only.** `--grayscale` converts to mode `L`, or `LA` when the image has transparency, so a transparent PNG stays transparent. It composes with `--rotate`, `--watermark`, and `--format` — with a watermark the output stays grayscale (`L`/`LA`), it does not come back as RGBA.
+- **Center-crop gives exact dimensions.** `--crop` trims the longer side equally on both sides to match the `--width` × `--height` aspect ratio, then resizes to exactly that size — a 1600×1200 photo with `--width 800 --height 800 --crop` comes out 800×800 instead of fitting inside the box at 800×600. Cropping happens after rotation, so `--rotate` + `--crop` crops the rotated image. It needs both `--width` and `--height` (it cannot combine with `--max-dimension`). Without `--upscale`, a target larger than the cropped image keeps the cropped size — the crop still applies, the image is just not enlarged. It composes with `--grayscale`, `--watermark`, and `--format`.
 - **An output folder inside the input folder is never re-processed.** With `--recursive` and `--out photos/resized`, repeat runs only process the originals — the previous run's outputs (and any stray files inside the output folder) are excluded, so outputs are never re-compressed and no nested `resized/resized/` appears.
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP.
 - **Watermark is text-only** (no image/logo watermark, no custom font file). The text is white with a thin dark outline at 50% opacity by default, the font size scales with the image width and shrinks to fit, and the image is composited as RGBA before saving — so a palette PNG watermarked and saved as PNG comes out as RGBA PNG. `--watermark-position` and `--watermark-opacity` do nothing without `--watermark`.
 
 ## Honest limits
 
-- **No cropping.** The only image effect is `--grayscale` (plus rotation and the text watermark).
+- **Cropping is center-crop only.** `--crop` always cuts the middle of the image to the target aspect ratio — there is no custom crop box, focal point, or off-center crop. The other image effects are `--grayscale` (plus rotation and the text watermark).
 - **Folders are processed recursively only with `--recursive`.** Without
   it, a folder is processed one level deep and subfolders are ignored.
   With it, the output directory mirrors the input's folder structure.

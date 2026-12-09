@@ -546,6 +546,154 @@ def main() -> int:
               and size_of(out / "landscape.jpg") == (800, 1067)
               and mode_of(out / "landscape.jpg") == "RGB", r.stderr.strip())
 
+        # --- new feature: --crop --------------------------------------
+        # landscape.jpg is 1600x1200: fitting inside an 800x800 box
+        # gives (800, 600), but cropping to the square aspect first
+        # gives exactly (800, 800).
+        out = tmp / "c0"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--out", out)
+        check("crop: without --crop, 800x800 box fits inside at 800x600",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600),
+              r.stderr.strip())
+
+        out = tmp / "c1"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--crop", "--out", out)
+        check("crop: landscape to exact square 800x800",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 800),
+              r.stderr.strip())
+
+        out = tmp / "c2"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 400,
+                "--crop", "--out", out)
+        check("crop: landscape to exact wide 800x400",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 400),
+              r.stderr.strip())
+
+        out = tmp / "c3"
+        r = run(INPUT / "portrait.png", "--width", 400, "--height", 400,
+                "--crop", "--out", out)
+        check("crop: portrait to exact square 400x400",
+              r.returncode == 0
+              and size_of(out / "portrait.png") == (400, 400),
+              r.stderr.strip())
+
+        # The crop takes the middle, not the left or right edge: a
+        # 300x200 image striped red|green|blue, cropped square, keeps
+        # red on the left edge, green in the middle, blue on the right
+        # edge. A left-edge crop would be green on the right; a
+        # right-edge crop would be green on the left.
+        stripes = tmp / "stripes.png"
+        striped = Image.new("RGB", (300, 200))
+        spx = striped.load()
+        for y in range(200):
+            for x in range(300):
+                spx[x, y] = (255, 0, 0) if x < 100 else (
+                    (0, 255, 0) if x < 200 else (0, 0, 255))
+        striped.save(stripes)
+        out = tmp / "c4"
+        r = run(stripes, "--width", 100, "--height", 100, "--crop",
+                "--out", out)
+        with Image.open(out / "stripes.png") as sim:
+            srgb = sim.convert("RGB")
+            left_px = srgb.getpixel((5, 50))
+            mid_px = srgb.getpixel((50, 50))
+            right_px = srgb.getpixel((95, 50))
+        check("crop: center crop keeps the middle third, not an edge",
+              r.returncode == 0
+              and size_of(out / "stripes.png") == (100, 100)
+              and left_px[0] > 200 and left_px[1] < 50
+              and mid_px[1] > 200 and mid_px[0] < 50
+              and right_px[2] > 200 and right_px[0] < 50,
+              f"left={left_px} mid={mid_px} right={right_px} "
+              f"{r.stderr.strip()}")
+
+        out = tmp / "c5"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--rotate", 90, "--crop", "--out", out)
+        check("crop: rotate 90 first, then crop to exact square",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 800),
+              r.stderr.strip())
+
+        out = tmp / "c6"
+        r = run(INPUT / "small.jpg", "--width", 800, "--height", 800,
+                "--crop", "--out", out)
+        check("crop: no upscale by default keeps small image at 400x400",
+              r.returncode == 0
+              and size_of(out / "small.jpg") == (400, 400),
+              r.stderr.strip())
+
+        out = tmp / "c7"
+        r = run(INPUT / "small.jpg", "--width", 800, "--height", 800,
+                "--crop", "--upscale", "--out", out)
+        check("crop: --upscale enlarges small image to exact 800x800",
+              r.returncode == 0
+              and size_of(out / "small.jpg") == (800, 800),
+              r.stderr.strip())
+
+        out = tmp / "c8"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--crop", "--format", "png", "--grayscale", "--out", out)
+        check("crop + grayscale + png: exact size, mode L",
+              r.returncode == 0
+              and size_of(out / "landscape.png") == (800, 800)
+              and mode_of(out / "landscape.png") == "L", r.stderr.strip())
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--crop",
+                "--out", tmp / "c-noheight")
+        check("crop: width without height rejected", r.returncode == 2)
+
+        r = run(INPUT / "landscape.jpg", "--height", 800, "--crop",
+                "--out", tmp / "c-nowidth")
+        check("crop: height without width rejected", r.returncode == 2)
+
+        r = run(INPUT / "landscape.jpg", "--max-dimension", 800, "--crop",
+                "--out", tmp / "c-maxdim")
+        check("crop: --max-dimension rejected", r.returncode == 2)
+
+        # --- fix: --grayscale + --watermark stayed RGBA ---------------
+        # apply_watermark() returns RGBA, which undid the grayscale
+        # conversion — a grayscale PNG came out mode RGBA instead of
+        # L/LA, contradicting the README's "converts to mode L" claim.
+        out = tmp / "gw1"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+                "--grayscale", "--watermark", "© Simple", "--out", out)
+        gw1_mode = mode_of(out / "landscape.png") if r.returncode == 0 else "?"
+        with Image.open(out / "landscape.png") as gim:
+            gw_px = gim.convert("RGB").getpixel((400, 300))
+        check("fix: grayscale + watermark png stays mode L",
+              r.returncode == 0
+              and gw1_mode == "L"
+              and gw_px[0] == gw_px[1] == gw_px[2],
+              f"mode={gw1_mode} px={gw_px} {r.stderr.strip()}")
+
+        rgba_gw = tmp / "gw-rgba.png"
+        Image.new("RGBA", (400, 300), (255, 0, 0, 128)).save(rgba_gw)
+        out = tmp / "gw2"
+        r = run(rgba_gw, "--width", 200, "--format", "png",
+                "--grayscale", "--watermark", "© Simple", "--out", out)
+        with Image.open(out / "gw-rgba.png") as gim:
+            gw_mode = gim.mode
+            gw_rgba = gim.convert("RGBA").getpixel((10, 10))
+        check("fix: grayscale + watermark RGBA stays LA, alpha kept",
+              r.returncode == 0 and gw_mode == "LA" and gw_rgba[3] == 128
+              and gw_rgba[0] == gw_rgba[1] == gw_rgba[2],
+              f"mode={gw_mode} px={gw_rgba} {r.stderr.strip()}")
+
+        out = tmp / "gw3"
+        r = run(INPUT / "landscape.jpg", "--width", 800,
+                "--grayscale", "--watermark", "© Simple", "--out", out)
+        with Image.open(out / "landscape.jpg") as jim:
+            gw_jpg = jim.convert("RGB").getpixel((400, 300))
+        check("fix: grayscale + watermark jpeg still grey",
+              r.returncode == 0 and max(gw_jpg) - min(gw_jpg) <= 2,
+              f"px={gw_jpg} {r.stderr.strip()}")
+
         # --- fix: --out inside the input folder with --recursive --------
         # Before the fix the second run re-ingested its own outputs:
         # 4 images "processed", outputs re-compressed, and a nested
