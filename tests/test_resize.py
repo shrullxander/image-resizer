@@ -612,6 +612,112 @@ def main() -> int:
               f"left={left_px} mid={mid_px} right={right_px} "
               f"{r.stderr.strip()}")
 
+        # --- --crop-position: which part of the image survives -------
+        # Same red|green|blue stripes, cropped square: --crop-position
+        # left keeps red|green, right keeps green|blue (center, tested
+        # above, keeps all three). The left edge pixel of a left crop
+        # is red and the right edge pixel is green; mirrored for right.
+        out = tmp / "cp1"
+        r = run(stripes, "--width", 100, "--height", 100, "--crop",
+                "--crop-position", "left", "--out", out)
+        with Image.open(out / "stripes.png") as sim:
+            srgb = sim.convert("RGB")
+            lp = srgb.getpixel((5, 50))
+            rp = srgb.getpixel((95, 50))
+        check("crop-position left keeps the left two thirds",
+              r.returncode == 0
+              and size_of(out / "stripes.png") == (100, 100)
+              and lp[0] > 200 and lp[1] < 50
+              and rp[1] > 200 and rp[0] < 50,
+              f"left={lp} right={rp} {r.stderr.strip()}")
+
+        out = tmp / "cp2"
+        r = run(stripes, "--width", 100, "--height", 100, "--crop",
+                "--crop-position", "right", "--out", out)
+        with Image.open(out / "stripes.png") as sim:
+            srgb = sim.convert("RGB")
+            lp = srgb.getpixel((5, 50))
+            rp = srgb.getpixel((95, 50))
+        check("crop-position right keeps the right two thirds",
+              r.returncode == 0
+              and size_of(out / "stripes.png") == (100, 100)
+              and lp[1] > 200 and lp[0] < 50
+              and rp[2] > 200 and rp[0] < 50,
+              f"left={lp} right={rp} {r.stderr.strip()}")
+
+        # Vertical stripes: red on top, green in the middle, blue at
+        # the bottom. Cropping to a square keeps the top two thirds
+        # with --crop-position top and the bottom two thirds with
+        # bottom (the crop removes one 100-row third).
+        hstripes = tmp / "hstripes.png"
+        hstriped = Image.new("RGB", (200, 300))
+        hpx = hstriped.load()
+        for y in range(300):
+            for x in range(200):
+                hpx[x, y] = (255, 0, 0) if y < 100 else (
+                    (0, 255, 0) if y < 200 else (0, 0, 255))
+        hstriped.save(hstripes)
+        out = tmp / "cp3"
+        r = run(hstripes, "--width", 100, "--height", 100, "--crop",
+                "--crop-position", "top", "--out", out)
+        with Image.open(out / "hstripes.png") as sim:
+            srgb = sim.convert("RGB")
+            tp = srgb.getpixel((50, 5))
+            bp = srgb.getpixel((50, 95))
+        check("crop-position top keeps the top two thirds",
+              r.returncode == 0
+              and size_of(out / "hstripes.png") == (100, 100)
+              and tp[0] > 200 and tp[1] < 50
+              and bp[1] > 200 and bp[0] < 50,
+              f"top={tp} bottom={bp} {r.stderr.strip()}")
+
+        out = tmp / "cp4"
+        r = run(hstripes, "--width", 100, "--height", 100, "--crop",
+                "--crop-position", "bottom", "--out", out)
+        with Image.open(out / "hstripes.png") as sim:
+            srgb = sim.convert("RGB")
+            tp = srgb.getpixel((50, 5))
+            bp = srgb.getpixel((50, 95))
+        check("crop-position bottom keeps the bottom two thirds",
+              r.returncode == 0
+              and size_of(out / "hstripes.png") == (100, 100)
+              and tp[1] > 200 and tp[0] < 50
+              and bp[2] > 200 and bp[0] < 50,
+              f"top={tp} bottom={bp} {r.stderr.strip()}")
+
+        # A corner position anchors both axes: bottom-right on the
+        # vertical stripes keeps green on top and blue at the bottom
+        # (same as bottom here — the image is already the target
+        # width), and an invalid position is rejected.
+        out = tmp / "cp5"
+        r = run(hstripes, "--width", 100, "--height", 100, "--crop",
+                "--crop-position", "bottom-right", "--out", out)
+        check("crop-position bottom-right accepted, exact size",
+              r.returncode == 0
+              and size_of(out / "hstripes.png") == (100, 100),
+              r.stderr.strip())
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--crop-position", "top", "--out", tmp / "cp-nocrop")
+        check("crop-position without --crop rejected", r.returncode == 2)
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--crop-position", "middle", "--out", tmp / "cp-bad")
+        check("crop-position with unknown value rejected",
+              r.returncode == 2)
+
+        # --- fix: "done:" line reports the true original size --------
+        # Before the fix the line reported the post-crop size as the
+        # original: a 1600x1200 photo cropped to a square printed
+        # "1200x1200 -> 800x800" instead of "1600x1200 -> 800x800".
+        out = tmp / "c9"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
+                "--crop", "--out", out)
+        check("fix: crop run reports the true original size",
+              r.returncode == 0
+              and "1600x1200 -> 800x800" in r.stdout,
+              r.stdout.strip() + " " + r.stderr.strip())
+
         out = tmp / "c5"
         r = run(INPUT / "landscape.jpg", "--width", 800, "--height", 800,
                 "--rotate", 90, "--crop", "--out", out)

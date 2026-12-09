@@ -11,6 +11,7 @@ Usage:
     python resize.py photo.jpg --width 800 --rotate 90
     python resize.py photo.jpg --width 800 --grayscale
     python resize.py photo.jpg --width 800 --height 800 --crop
+    python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -48,6 +49,13 @@ Behaviour:
   ratio (after rotation, before resizing), so the output is exactly
   --width x --height. Without --upscale, a target larger than the
   cropped image keeps the cropped size instead of enlarging it.
+  --crop-position picks which part of the image survives the crop
+  (center by default, or an edge/corner such as top or bottom-right);
+  it needs --crop.
+- The "done:" line reports the input file's true original size, even
+  when --crop or --rotate changed the dimensions first: a 1600x1200
+  photo cropped to a square reports "1600x1200 -> 800x800", not the
+  cropped 1200x1200 as its original size.
 - With a folder input, an --out directory inside the input folder is
   excluded from the inputs, so repeat --recursive runs never
   re-process their own outputs.
@@ -93,6 +101,13 @@ FORMAT_EXTENSIONS = {
 
 # Valid --watermark-position values.
 WATERMARK_POSITIONS = ("bottom-right", "bottom-left", "top-right", "top-left", "center")
+
+# Valid --crop-position values.
+CROP_POSITIONS = (
+    "center",
+    "top", "bottom", "left", "right",
+    "top-left", "top-right", "bottom-left", "bottom-right",
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -201,6 +216,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(needs both --width and --height)",
     )
     parser.add_argument(
+        "--crop-position",
+        type=str,
+        default=None,
+        choices=CROP_POSITIONS,
+        help="which part of the image the crop keeps: center (default), "
+        "an edge (top, bottom, left, right), or a corner (top-left, "
+        "top-right, bottom-left, bottom-right); needs --crop",
+    )
+    parser.add_argument(
         "--watermark-position",
         type=str,
         default=None,
@@ -239,6 +263,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.crop and (args.width is None or args.height is None):
         parser.error("--crop needs both --width and --height "
                      "(it crops to their aspect ratio)")
+    if args.crop_position is not None and not args.crop:
+        parser.error("--crop-position needs --crop")
+    if args.crop_position is None:
+        args.crop_position = "center"
     if args.width is None and args.height is None and args.max_dimension is None:
         parser.error("give a target size: --width, --height, or --max-dimension")
     if args.in_place and args.out is not None:
@@ -370,26 +398,47 @@ def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
     return img.rotate(-deg, expand=True, resample=Image.BICUBIC)
 
 
-def center_crop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
-    """Center-crop img to the target_w x target_h aspect ratio.
+def center_crop(
+    img: Image.Image, target_w: int, target_h: int, position: str = "center"
+) -> Image.Image:
+    """Crop img to the target_w x target_h aspect ratio, keeping the
+    part of the image `position` names.
 
-    The longer side is trimmed equally on both sides; the shorter side
-    is untouched. If the image already has the target aspect ratio
-    this is a no-op. Cropping to the aspect (not to exact pixels)
-    leaves the resize step in charge of the final size, so the
-    no-upscale rule still applies: a cropped image smaller than the
-    target is kept at its cropped size unless --upscale is passed.
+    `position` is center (the default), an edge (top, bottom, left,
+    right), or a corner (top-left, top-right, bottom-left,
+    bottom-right). The longer side is trimmed; the shorter side is
+    untouched. Only the axis being trimmed is affected — "top" on a
+    landscape image still centers horizontally, and "left" on a
+    portrait image still centers vertically. If the image already has
+    the target aspect ratio this is a no-op. Cropping to the aspect
+    (not to exact pixels) leaves the resize step in charge of the
+    final size, so the no-upscale rule still applies: a cropped image
+    smaller than the target is kept at its cropped size unless
+    --upscale is passed.
     """
     w, h = img.size
     target_aspect = target_w / target_h
     aspect = w / h
+    # Anchor fractions along each axis: 0 = start edge, 0.5 = centre,
+    # 1 = end edge. "center" is 0.5 on both axes; an edge names one
+    # axis and leaves the other centred; a corner names both.
+    x_anchor = 0.5
+    y_anchor = 0.5
+    if "left" in position:
+        x_anchor = 0.0
+    elif "right" in position:
+        x_anchor = 1.0
+    if "top" in position:
+        y_anchor = 0.0
+    elif "bottom" in position:
+        y_anchor = 1.0
     if aspect > target_aspect:
         new_w = max(1, round(h * target_aspect))
-        left = (w - new_w) // 2
+        left = min(max(0, round((w - new_w) * x_anchor)), w - new_w)
         return img.crop((left, 0, left + new_w, h))
     if aspect < target_aspect:
         new_h = max(1, round(w / target_aspect))
-        top = (h - new_h) // 2
+        top = min(max(0, round((h - new_h) * y_anchor)), h - new_h)
         return img.crop((0, top, w, top + new_h))
     return img
 
@@ -421,6 +470,13 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         # already handle "I".
         if img.mode == "I;16":
             img = img.convert("I")
+        # The "done:" line reports the input's true size: capture it
+        # before rotation/cropping change the dimensions, so a
+        # 1600x1200 photo cropped to a square reports "1600x1200 ->
+        # 800x800" instead of the cropped 1200x1200 as its original
+        # size. The resize itself still works on the rotated/cropped
+        # image (pre_w/pre_h below).
+        orig_w, orig_h = img.size
         # Rotate before measuring: --width/--height apply to the rotated
         # dimensions (a 1600x1200 photo rotated 90° is 1200x1600).
         if getattr(args, "rotate", 0):
@@ -428,11 +484,14 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         # Crop after rotation, before resizing: --width/--height describe
         # the cropped image, so the output ends up exactly that size.
         if getattr(args, "crop", False):
-            img = center_crop(img, args.width, args.height)
-        orig_w, orig_h = img.size
-        new_w, new_h = target_size(orig_w, orig_h, args)
+            img = center_crop(
+                img, args.width, args.height,
+                getattr(args, "crop_position", "center"),
+            )
+        pre_w, pre_h = img.size
+        new_w, new_h = target_size(pre_w, pre_h, args)
 
-        if (new_w, new_h) != (orig_w, orig_h):
+        if (new_w, new_h) != (pre_w, pre_h):
             img = img.resize((new_w, new_h), Image.LANCZOS)
 
         grayscale_alpha = False
