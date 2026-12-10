@@ -822,6 +822,138 @@ def main() -> int:
               and "2 image(s) processed" in r.stdout
               and "resized/notes.txt" not in r.stdout
               and not (fix_out / "resized").exists(), r.stderr.strip())
+
+        # --- new feature: --quality (done line + lossless note) --------
+        # NOTE: the --quality flag itself already existed (default 85,
+        # applied to JPEG/WebP); this run wires up the two missing
+        # behaviours: the done line shows it when set explicitly, and
+        # a lossless format notes that it was ignored instead of
+        # failing.
+        out = tmp / "q1"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--quality", 50,
+                "--out", out)
+        check("quality: accepted, shown in done line",
+              r.returncode == 0
+              and size_of(out / "landscape.jpg") == (800, 600)
+              and ", quality 50" in r.stdout, r.stderr.strip())
+
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--quality", 0,
+                "--out", tmp / "q-bad0")
+        check("quality: 0 rejected", r.returncode == 2)
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--quality", 101,
+                "--out", tmp / "q-bad101")
+        check("quality: 101 rejected", r.returncode == 2)
+
+        out = tmp / "q-edge1"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--quality", 1,
+                "--out", out)
+        check("quality: 1 accepted", r.returncode == 0
+              and ", quality 1" in r.stdout, r.stderr.strip())
+        out = tmp / "q-edge100"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--quality", 100,
+                "--out", out)
+        check("quality: 100 accepted", r.returncode == 0
+              and ", quality 100" in r.stdout, r.stderr.strip())
+
+        # Low quality really does compress more: the same noisy photo
+        # at q10 is much smaller than at q95.
+        qlo = tmp / "q-lo"
+        run(INPUT / "landscape.jpg", "--width", 800, "--quality", 10,
+            "--out", qlo)
+        qhi = tmp / "q-hi"
+        run(INPUT / "landscape.jpg", "--width", 800, "--quality", 95,
+            "--out", qhi)
+        lo_size = (qlo / "landscape.jpg").stat().st_size
+        hi_size = (qhi / "landscape.jpg").stat().st_size
+        check("quality: low quality JPEG smaller than high quality",
+              lo_size < hi_size, f"q10={lo_size} q95={hi_size}")
+
+        # PNG ignores quality: the done line says so, and the bytes
+        # are identical with and without it.
+        out = tmp / "q-png"
+        r = run(INPUT / "portrait.png", "--width", 400, "--quality", 10,
+                "--out", out)
+        check("quality: PNG run notes it was ignored, not an error",
+              r.returncode == 0
+              and "--quality ignored for PNG (lossless)" in r.stdout,
+              r.stdout.strip() + " " + r.stderr.strip())
+        png_lo = tmp / "q-png-lo"
+        run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+            "--quality", 10, "--out", png_lo)
+        png_hi = tmp / "q-png-hi"
+        run(INPUT / "landscape.jpg", "--width", 800, "--format", "png",
+            "--quality", 95, "--out", png_hi)
+        check("quality: PNG bytes identical at q10 and q95",
+              (png_lo / "landscape.png").read_bytes()
+              == (png_hi / "landscape.png").read_bytes())
+
+        # Unset quality stays silent in the done line.
+        out = tmp / "q-def"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--out", out)
+        check("quality: unset stays silent in done line",
+              r.returncode == 0 and "quality" not in r.stdout,
+              r.stdout.strip())
+
+        # Composes with --format webp (and batch): quality applies and
+        # shows on every done line, and low quality is smaller.
+        out = tmp / "q-webp-lo"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--format", "webp",
+                "--quality", 20, "--out", out)
+        check("quality: composes with --format webp",
+              r.returncode == 0
+              and (out / "landscape.webp").exists()
+              and format_of(out / "landscape.webp") == "WEBP"
+              and ", quality 20" in r.stdout, r.stderr.strip())
+        out = tmp / "q-webp-hi"
+        run(INPUT / "landscape.jpg", "--width", 800, "--format", "webp",
+            "--quality", 95, "--out", out)
+        check("quality: low quality WebP smaller than high quality",
+              (tmp / "q-webp-lo" / "landscape.webp").stat().st_size
+              < (out / "landscape.webp").stat().st_size)
+
+        out = tmp / "q-batch"
+        r = run(BATCH, "--width", 200, "--format", "webp", "--quality", 30,
+                "--out", out)
+        check("quality: batch webp run shows quality on every done line",
+              r.returncode == 0
+              and "3 image(s) processed" in r.stdout
+              and r.stdout.count(", quality 30") == 3, r.stdout.strip())
+
+        r = run("--version")
+        check("--version reports 1.9.0",
+              r.returncode == 0 and "1.9.0" in r.stdout, r.stdout.strip())
+
+        # --- fix: colour-space modes (LAB/HSV/YCbCr/RGBX/RGBa) --------
+        # A LAB TIFF failed outright for PNG/GIF/BMP output ("cannot
+        # write mode LAB as PNG" / "image has wrong mode"): those
+        # formats cannot store the mode, and only some branches
+        # converted it. Now every branch normalises to RGB/RGBA first.
+        lab = tmp / "lab.tiff"
+        Image.new("LAB", (200, 150), (50, 128, 128)).save(lab)
+        for fmt in ("png", "gif", "bmp"):
+            out = tmp / f"f-lab-{fmt}"
+            r = run(lab, "--width", 100, "--format", fmt, "--out", out)
+            check(f"fix: LAB tiff -> {fmt}",
+                  r.returncode == 0
+                  and size_of(out / f"lab.{fmt}") == (100, 75),
+                  r.stderr.strip())
+        out = tmp / "f-lab-png-px"
+        run(lab, "--width", 100, "--format", "png", "--out", out)
+        with Image.open(out / "lab.png") as lim:
+            lab_px = lim.convert("RGB").getpixel((50, 37))
+        check("fix: LAB tiff -> png pixels are neutral grey",
+              lab_px[0] == lab_px[1] == lab_px[2]
+              and 30 <= lab_px[0] <= 70, f"px={lab_px}")
+        out = tmp / "f-lab-tiff"
+        r = run(lab, "--width", 100, "--out", out)
+        check("fix: LAB tiff kept as tiff still works",
+              r.returncode == 0
+              and size_of(out / "lab.tiff") == (100, 75), r.stderr.strip())
+        out = tmp / "f-lab-jpg"
+        r = run(lab, "--width", 100, "--format", "jpg", "--out", out)
+        check("fix: LAB tiff -> jpg still works",
+              r.returncode == 0
+              and size_of(out / "lab.jpg") == (100, 75), r.stderr.strip())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

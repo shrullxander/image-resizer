@@ -117,7 +117,7 @@ python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
 | `--width N` | Target width in pixels |
 | `--height N` | Target height in pixels |
 | `--max-dimension N` | Cap the longest side at N pixels (cannot combine with `--width`/`--height`) |
-| `--quality N` | JPEG/WebP quality, 1–100 (default: 85) |
+| `--quality N` | JPEG/WebP quality, 1–100 (default: 85). When set explicitly the `done:` line shows it (`, quality 80`); for a lossless output format (PNG, GIF, BMP, TIFF) it is ignored and the `done:` line says so (`, --quality ignored for PNG (lossless)`) instead of erroring |
 | `--format FMT` | Convert output to `jpg`, `png`, `webp`, `gif`, `bmp`, or `tiff` (default: keep the input format) |
 | `--webp` | Shorthand for `--format webp` (cannot combine with `--format` or `--in-place`) |
 | `--out DIR` | Output directory (default: `resized/` next to a single file, `<folder>_resized/` for a folder) |
@@ -150,7 +150,7 @@ python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
 - **Grayscale is luminance-only.** `--grayscale` converts to mode `L`, or `LA` when the image has transparency, so a transparent PNG stays transparent. It composes with `--rotate`, `--watermark`, and `--format` — with a watermark the output stays grayscale (`L`/`LA`), it does not come back as RGBA.
 - **Center-crop gives exact dimensions.** `--crop` trims the longer side to match the `--width` × `--height` aspect ratio, then resizes to exactly that size — a 1600×1200 photo with `--width 800 --height 800 --crop` comes out 800×800 instead of fitting inside the box at 800×600. Cropping happens after rotation, so `--rotate` + `--crop` crops the rotated image. It needs both `--width` and `--height` (it cannot combine with `--max-dimension`). Without `--upscale`, a target larger than the cropped image keeps the cropped size — the crop still applies, the image is just not enlarged. It composes with `--grayscale`, `--watermark`, and `--format`. `--crop-position` chooses which part survives the crop: `center` (the default) trims both sides equally, `top`/`bottom`/`left`/`right` keep that edge, and the four corners anchor both axes — only the axis being trimmed is affected, so `top` on a landscape photo still centers horizontally. The `done:` line reports the input file's true original size even when the crop (or rotation) changed the dimensions first.
 - **An output folder inside the input folder is never re-processed.** With `--recursive` and `--out photos/resized`, repeat runs only process the originals — the previous run's outputs (and any stray files inside the output folder) are excluded, so outputs are never re-compressed and no nested `resized/resized/` appears.
-- **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP.
+- **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP. If `--quality` is set explicitly on a PNG (or GIF/BMP/TIFF) run, the `done:` line notes that it was ignored for that lossless format instead of failing; without `--quality` the line stays silent.
 - **Watermark is text-only** (no image/logo watermark, no custom font file). The text is white with a thin dark outline at 50% opacity by default, the font size scales with the image width and shrinks to fit, and the image is composited as RGBA before saving — so a palette PNG watermarked and saved as PNG comes out as RGBA PNG. `--watermark-position` and `--watermark-opacity` do nothing without `--watermark`.
 
 ## Honest limits

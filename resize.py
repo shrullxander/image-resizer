@@ -34,8 +34,11 @@ Behaviour:
   suffix (a-1.webp) instead of silently overwriting the first — a
   pre-existing file in the output folder is still overwritten on a
   re-run, so repeat runs stay idempotent.
-- JPEG/WebP use --quality (1-100, default 85). PNG output is saved with
-  optimize=True (quality is ignored for PNG).
+- JPEG/WebP use --quality (1-100, default 85). When --quality is given
+  explicitly, the "done:" line shows it (", quality 80"); for a lossless
+  output format such as PNG the line notes that it was ignored instead
+  (", --quality ignored for PNG (lossless)") — never an error. PNG
+  output is saved with optimize=True.
 - --rotate turns the image clockwise by the given degrees before
   resizing, so --width/--height apply to the rotated dimensions.
   Multiples of 90° are exact (no resampling); other angles are
@@ -71,6 +74,8 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+__version__ = "1.9.0"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 
@@ -140,8 +145,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--quality",
         type=int,
-        default=85,
-        help="JPEG/WebP quality, 1-100 (default: 85)",
+        default=None,
+        help="JPEG/WebP quality, 1-100 (default: 85; ignored for lossless "
+        "formats such as PNG — the done line says so when it is set)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
         "--out",
@@ -256,8 +267,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--height must be a positive integer")
     if args.max_dimension is not None and args.max_dimension <= 0:
         parser.error("--max-dimension must be a positive integer")
-    if not 1 <= args.quality <= 100:
+    if args.quality is not None and not 1 <= args.quality <= 100:
         parser.error("--quality must be between 1 and 100")
+    # Remember whether --quality was given explicitly: the done line
+    # shows it then (", quality 80"), and notes when a lossless
+    # format ignored it. Unset keeps the old default, 85.
+    args.quality_explicit = args.quality is not None
+    if args.quality is None:
+        args.quality = 85
     if args.max_dimension is not None and (args.width is not None or args.height is not None):
         parser.error("--max-dimension cannot be combined with --width/--height")
     if args.crop and (args.width is None or args.height is None):
@@ -458,8 +475,13 @@ def to_grayscale(img: Image.Image) -> Image.Image:
     return img.convert("L")
 
 
-def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, int, int, int]:
-    """Resize/compress one image. Returns (orig_w, orig_h, new_w, new_h)."""
+def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, int, int, int, str]:
+    """Resize/compress one image.
+
+    Returns (orig_w, orig_h, new_w, new_h, fmt) — the input's true
+    size, the output size, and the Pillow format name the file was
+    actually saved as (needed for the done line's quality note).
+    """
     with Image.open(src) as img:
         img = ImageOps.exif_transpose(img)  # honour phone/camera rotation
         # Pillow cannot resize 16-bit grayscale ("I;16") images: resize()
@@ -518,7 +540,10 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
 
         save_kwargs: dict = {}
         if fmt in QUALITY_FORMATS:
-            save_kwargs["quality"] = args.quality
+            # A namespace built outside parse_args may carry no quality
+            # (None); fall back to the default 85 rather than passing
+            # None to Pillow.
+            save_kwargs["quality"] = getattr(args, "quality", None) or 85
             # JPEG has no alpha channel; composite transparency onto white.
             # WebP supports alpha, so it is left untouched.
             if fmt == "JPEG":
@@ -547,32 +572,51 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
                     img = img.convert("RGB")
         elif fmt == "PNG":
             save_kwargs["optimize"] = True
-            # PNG cannot store CMYK, palette-with-alpha, or float pixels.
+            # PNG cannot store CMYK, palette-with-alpha, float pixels,
+            # or colour-space modes: a LAB TIFF failed outright
+            # ("cannot write mode LAB as PNG") instead of converting
+            # the way CMYK already did. RGBa keeps its alpha (RGBA);
+            # the rest become plain RGB.
             if img.mode == "CMYK":
                 img = img.convert("RGB")
             elif img.mode == "PA":
                 img = img.convert("RGBA")
             elif img.mode == "F":
                 img = img.convert("RGB")
+            elif img.mode == "RGBa":
+                img = img.convert("RGBA")
+            elif img.mode in ("LAB", "HSV", "YCbCr", "RGBX"):
+                img = img.convert("RGB")
         elif fmt == "GIF":
-            # GIF cannot store CMYK or palette-with-alpha.
+            # GIF cannot store CMYK, palette-with-alpha, or
+            # colour-space modes (same LAB-TIFF failure as PNG).
             if img.mode == "CMYK":
                 img = img.convert("RGB")
             elif img.mode == "PA":
                 img = img.convert("RGBA")
+            elif img.mode in ("LAB", "HSV", "YCbCr", "RGBX", "RGBa"):
+                img = img.convert("RGB")
         elif fmt == "BMP":
             # BMP cannot store CMYK, grey-alpha, palette-with-alpha,
-            # or integer/float pixels (RGBA itself is fine).
+            # integer/float pixels (RGBA itself is fine), or
+            # colour-space modes (same LAB-TIFF failure as PNG).
             if img.mode == "CMYK":
                 img = img.convert("RGB")
             elif img.mode in ("LA", "PA"):
                 img = img.convert("RGBA")
             elif img.mode in ("I", "I;16", "F"):
                 img = img.convert("RGB")
+            elif img.mode in ("LAB", "HSV", "YCbCr", "RGBX", "RGBa"):
+                img = img.convert("RGB")
+        elif fmt == "TIFF":
+            # TIFF stores most modes, but not HSV or premultiplied
+            # alpha (RGBa) — same class of failure as the LAB case.
+            if img.mode in ("HSV", "RGBa"):
+                img = img.convert("RGB")
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         img.save(dst, format=fmt, **save_kwargs)
-        return orig_w, orig_h, new_w, new_h
+        return orig_w, orig_h, new_w, new_h, fmt
 
 
 def output_name(src: Path, args: argparse.Namespace) -> str:
@@ -731,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
             dst = unique_output_path(dst, claimed)
             claimed.add(dst)
         try:
-            orig_w, orig_h, new_w, new_h = process_image(img_path, dst, args)
+            orig_w, orig_h, new_w, new_h, fmt = process_image(img_path, dst, args)
         except Exception as exc:  # corrupt file, unreadable, etc. — keep going
             print(f"failed: {img_path.name}: {exc}", file=sys.stderr)
             continue
@@ -742,8 +786,17 @@ def main(argv: list[str] | None = None) -> int:
             size_note = f", {before:,} -> {after:,} bytes"
         changed = " (dimensions unchanged — not upscaled)" if (new_w, new_h) == (orig_w, orig_h) else ""
         renamed = f" -> {dst.name}" if dst.name != img_path.name else ""
+        # When --quality was given explicitly, say what happened to
+        # it: applied for JPEG/WebP, ignored (with a note, not an
+        # error) for a lossless output format. Unset stays silent.
+        quality_note = ""
+        if getattr(args, "quality_explicit", False):
+            if fmt in QUALITY_FORMATS:
+                quality_note = f", quality {args.quality}"
+            else:
+                quality_note = f", --quality ignored for {fmt} (lossless)"
         print(f"done: {img_path.name}{renamed}: {orig_w}x{orig_h} -> {new_w}x{new_h}"
-              f"{size_note}{changed}")
+              f"{size_note}{changed}{quality_note}")
         processed += 1
 
     print(f"\n{processed} image(s) processed"
