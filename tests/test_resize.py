@@ -919,9 +919,138 @@ def main() -> int:
               and "3 image(s) processed" in r.stdout
               and r.stdout.count(", quality 30") == 3, r.stdout.strip())
 
+        # --- fix: --grayscale on a LAB TIFF ------------------------------
+        # to_grayscale() converted straight to L, and Pillow raises
+        # "conversion from LAB to RGB not supported" for that — a LAB
+        # TIFF with --grayscale failed outright for every output
+        # format, even though the same file without --grayscale worked
+        # (the save branches already normalise LAB to RGB). LAB now
+        # goes through RGB first, like the save branches do.
+        lab_gray = tmp / "lab-gray.tiff"
+        Image.new("LAB", (200, 150), (50, 128, 128)).save(lab_gray)
+        out = tmp / "f-lab-gray-png"
+        r = run(lab_gray, "--width", 100, "--grayscale", "--format", "png",
+                "--out", out)
+        with Image.open(out / "lab-gray.png") as gim:
+            lg_px = gim.convert("RGB").getpixel((50, 37))
+        check("fix: LAB tiff --grayscale -> png is mode L, grey pixels",
+              r.returncode == 0
+              and mode_of(out / "lab-gray.png") == "L"
+              and lg_px[0] == lg_px[1] == lg_px[2],
+              f"px={lg_px} {r.stderr.strip()}")
+        out = tmp / "f-lab-gray-tiff"
+        r = run(lab_gray, "--width", 100, "--grayscale", "--out", out)
+        check("fix: LAB tiff --grayscale kept as tiff",
+              r.returncode == 0
+              and size_of(out / "lab-gray.tiff") == (100, 75), r.stderr.strip())
+        out = tmp / "f-lab-gray-jpg"
+        r = run(lab_gray, "--width", 100, "--grayscale", "--format", "jpg",
+                "--out", out)
+        check("fix: LAB tiff --grayscale -> jpg",
+              r.returncode == 0
+              and size_of(out / "lab-gray.jpg") == (100, 75), r.stderr.strip())
+        out = tmp / "f-lab-gray-wm"
+        r = run(lab_gray, "--width", 100, "--grayscale", "--watermark", "© T",
+                "--format", "png", "--out", out)
+        check("fix: LAB tiff --grayscale + watermark stays mode L",
+              r.returncode == 0
+              and mode_of(out / "lab-gray.png") == "L", r.stderr.strip())
+        out = tmp / "f-lab-gray-rot"
+        r = run(lab_gray, "--max-dimension", 100, "--grayscale", "--rotate", 90,
+                "--out", out)
+        check("fix: LAB tiff --grayscale + rotate 90",
+              r.returncode == 0
+              and size_of(out / "lab-gray.tiff") == (75, 100), r.stderr.strip())
+
+        # --- new feature: --strip-metadata ------------------------------
+        # An ICC profile survives in PNG output by default (Pillow
+        # carries im.info["icc_profile"] over on save); --strip-metadata
+        # removes it, along with EXIF and DPI. EXIF orientation is
+        # still honoured first: exif.jpg comes out the right way up.
+        from PIL import ImageCms
+        from PIL.Image import Exif as PilExif
+
+        srgb = ImageCms.createProfile("sRGB")
+        icc_bytes = ImageCms.getOpenProfile(srgb).tobytes()
+        icc_png = tmp / "icc.png"
+        Image.new("RGB", (800, 600), (10, 200, 90)).save(
+            icc_png, icc_profile=icc_bytes)
+
+        out = tmp / "sm-kept"
+        r = run(icc_png, "--width", 400, "--out", out)
+        with Image.open(out / "icc.png") as im:
+            icc_kept = "icc_profile" in im.info
+        check("strip-metadata: ICC profile kept by default in PNG",
+              r.returncode == 0 and icc_kept, r.stderr.strip())
+
+        out = tmp / "sm-strip"
+        r = run(icc_png, "--width", 400, "--strip-metadata", "--out", out)
+        with Image.open(out / "icc.png") as im:
+            icc_gone = "icc_profile" not in im.info
+        check("strip-metadata: ICC profile removed from PNG",
+              r.returncode == 0 and icc_gone
+              and ", metadata stripped" in r.stdout, r.stderr.strip())
+
+        ex = PilExif()
+        ex[271] = "Canon"          # Make
+        ex[272] = "EOS R5"         # Model
+        ex[306] = "2026:12:01 10:00:00"  # DateTime
+        meta_jpg = tmp / "meta.jpg"
+        Image.new("RGB", (800, 600), (10, 200, 90)).save(
+            meta_jpg, quality=95, exif=ex)
+        out = tmp / "sm-jpg"
+        r = run(meta_jpg, "--width", 400, "--strip-metadata", "--out", out)
+        with Image.open(out / "meta.jpg") as im:
+            exif_gone = len(im.getexif()) == 0
+        check("strip-metadata: EXIF removed from JPEG",
+              r.returncode == 0 and exif_gone, r.stderr.strip())
+
+        dpi_png = tmp / "dpi.png"
+        Image.new("RGB", (800, 600), (10, 200, 90)).save(dpi_png, dpi=(300, 300))
+        out = tmp / "sm-dpi"
+        r = run(dpi_png, "--width", 400, "--strip-metadata", "--out", out)
+        with Image.open(out / "dpi.png") as im:
+            dpi_gone = "dpi" not in im.info
+        check("strip-metadata: DPI removed from PNG",
+              r.returncode == 0 and dpi_gone, r.stderr.strip())
+
+        out = tmp / "sm-exif"
+        r = run(INPUT / "exif.jpg", "--width", 600, "--strip-metadata",
+                "--out", out)
+        check("strip-metadata: EXIF orientation still honoured",
+              r.returncode == 0
+              and size_of(out / "exif.jpg") == (600, 900), r.stderr.strip())
+
+        # Composes with format conversion, rotation, and batch mode:
+        # every done line notes the strip.
+        batch_sm = tmp / "sm-batch-in"
+        batch_sm.mkdir()
+        Image.new("RGB", (400, 300), "red").save(
+            batch_sm / "a.png", icc_profile=icc_bytes)
+        Image.new("RGB", (400, 300), "blue").save(
+            batch_sm / "b.png", icc_profile=icc_bytes)
+        out = tmp / "sm-batch"
+        r = run(batch_sm, "--width", 200, "--strip-metadata",
+                "--format", "webp", "--rotate", 90, "--out", out)
+        with Image.open(out / "a.webp") as im:
+            a_stripped = "icc_profile" not in im.info
+        with Image.open(out / "b.webp") as im:
+            b_stripped = "icc_profile" not in im.info
+        check("strip-metadata: batch + webp + rotate 90, both stripped",
+              r.returncode == 0
+              and "2 image(s) processed" in r.stdout
+              and r.stdout.count(", metadata stripped") == 2
+              and a_stripped and b_stripped, r.stderr.strip())
+
+        out = tmp / "sm-silent"
+        r = run(INPUT / "landscape.jpg", "--width", 800, "--out", out)
+        check("strip-metadata: unset stays silent in done line",
+              r.returncode == 0 and "metadata stripped" not in r.stdout,
+              r.stdout.strip())
+
         r = run("--version")
-        check("--version reports 1.9.0",
-              r.returncode == 0 and "1.9.0" in r.stdout, r.stdout.strip())
+        check("--version reports 1.10.0",
+              r.returncode == 0 and "1.10.0" in r.stdout, r.stdout.strip())
 
         # --- fix: colour-space modes (LAB/HSV/YCbCr/RGBX/RGBa) --------
         # A LAB TIFF failed outright for PNG/GIF/BMP output ("cannot

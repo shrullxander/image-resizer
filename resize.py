@@ -12,6 +12,7 @@ Usage:
     python resize.py photo.jpg --width 800 --grayscale
     python resize.py photo.jpg --width 800 --height 800 --crop
     python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
+    python resize.py photo.jpg --width 800 --strip-metadata
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -47,7 +48,15 @@ Behaviour:
   transparency is preserved for images that have an alpha channel.
   It stays grayscale when combined with --watermark: the watermark
   is composited first and the result is converted back to L (or LA
-  when the image has transparency).
+  when the image has transparency). It works on every input mode,
+  including LAB TIFFs: Pillow cannot convert LAB straight to L, so
+  the image goes through RGB first.
+- --strip-metadata removes all metadata from the output: EXIF, the
+  ICC profile, PNG text chunks, and DPI. EXIF orientation is still
+  honoured first (the image comes out the right way up), and the
+  strip happens after that, just before saving. Without the flag the
+  output keeps whatever Pillow carries over on save — an ICC
+  profile survives in PNG output, for example.
 - --crop center-crops the image to the --width x --height aspect
   ratio (after rotation, before resizing), so the output is exactly
   --width x --height. Without --upscale, a target larger than the
@@ -75,7 +84,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 
@@ -218,6 +227,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="convert the output to grayscale (luminance only; "
         "transparency is preserved for images that have it)",
+    )
+    parser.add_argument(
+        "--strip-metadata",
+        action="store_true",
+        help="strip all metadata from the output: EXIF, ICC profile, "
+        "PNG text chunks, and DPI. EXIF orientation is still "
+        "honoured first, so the image comes out the right way up; "
+        "without this flag, whatever Pillow carries over on save "
+        "(e.g. an ICC profile in PNG output) is kept",
     )
     parser.add_argument(
         "--crop",
@@ -465,7 +483,13 @@ def to_grayscale(img: Image.Image) -> Image.Image:
 
     Images with an alpha channel become "LA" (luminance + alpha) so a
     transparent PNG stays transparent; everything else becomes "L".
+    LAB images cannot convert straight to L (Pillow raises
+    "conversion from LAB to RGB not supported"), so they go through
+    RGB first — the same normalisation the per-format save branches
+    already do for LAB output.
     """
+    if img.mode == "LAB":
+        img = img.convert("RGB")
     if img.mode in ("RGBA", "LA", "PA") or (
         img.mode == "P" and "transparency" in img.info
     ):
@@ -473,6 +497,24 @@ def to_grayscale(img: Image.Image) -> Image.Image:
     if img.mode == "L":
         return img
     return img.convert("L")
+
+
+def strip_metadata(img: Image.Image) -> Image.Image:
+    """Remove all metadata from img, in place, before saving.
+
+    Drops EXIF, the ICC profile, DPI, and any PNG text chunks
+    (im.text). Pixel data and the "transparency" entry a palette
+    image needs are untouched. Call this after exif_transpose has
+    already applied the orientation, and just before save(), so no
+    later step can re-attach anything — resize/rotate/crop/convert
+    all copy img.info forward.
+    """
+    for key in ("exif", "icc_profile", "dpi"):
+        img.info.pop(key, None)
+    text = getattr(img, "text", None)
+    if isinstance(text, dict):
+        text.clear()
+    return img
 
 
 def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, int, int, int, str]:
@@ -613,6 +655,9 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
             # alpha (RGBa) — same class of failure as the LAB case.
             if img.mode in ("HSV", "RGBa"):
                 img = img.convert("RGB")
+
+        if getattr(args, "strip_metadata", False):
+            img = strip_metadata(img)
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         img.save(dst, format=fmt, **save_kwargs)
@@ -795,8 +840,11 @@ def main(argv: list[str] | None = None) -> int:
                 quality_note = f", quality {args.quality}"
             else:
                 quality_note = f", --quality ignored for {fmt} (lossless)"
+        metadata_note = (
+            ", metadata stripped" if getattr(args, "strip_metadata", False) else ""
+        )
         print(f"done: {img_path.name}{renamed}: {orig_w}x{orig_h} -> {new_w}x{new_h}"
-              f"{size_note}{changed}{quality_note}")
+              f"{size_note}{changed}{quality_note}{metadata_note}")
         processed += 1
 
     print(f"\n{processed} image(s) processed"

@@ -110,6 +110,15 @@ near the top of a landscape):
 python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
 ```
 
+Strip all metadata from the output (EXIF, ICC profile, PNG text
+chunks, DPI) — useful before sharing a photo, since a camera's
+EXIF can carry location and device details. EXIF orientation is
+still honoured first, so the image comes out the right way up:
+
+```bash
+python resize.py photo.jpg --width 800 --strip-metadata
+```
+
 ### Options
 
 | Option | Description |
@@ -132,6 +141,7 @@ python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
 | `--grayscale` | Convert the output to grayscale (luminance only; transparency is preserved) |
 | `--crop` | Center-crop to the `--width` × `--height` aspect ratio before resizing, so the output is exactly `--width` × `--height` (needs both `--width` and `--height`) |
 | `--crop-position POS` | Which part of the image the crop keeps: `center` (default), an edge (`top`, `bottom`, `left`, `right`), or a corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`) — needs `--crop` |
+| `--strip-metadata` | Strip all metadata from the output: EXIF, ICC profile, PNG text chunks, and DPI. EXIF orientation is still honoured first, so the image comes out the right way up. Without it, whatever Pillow carries over on save is kept (an ICC profile survives in PNG output, for example) |
 
 ### Defaults worth knowing
 
@@ -147,7 +157,7 @@ python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
   re-run, so repeat runs stay idempotent.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
 - **Rotation happens before resizing.** `--rotate 90` turns a 1600×1200 photo into 1200×1600 first, so `--width 800` then gives 800×1067. Multiples of 90° are exact; other angles are resampled bicubic with the canvas expanded to fit (corners come out black).
-- **Grayscale is luminance-only.** `--grayscale` converts to mode `L`, or `LA` when the image has transparency, so a transparent PNG stays transparent. It composes with `--rotate`, `--watermark`, and `--format` — with a watermark the output stays grayscale (`L`/`LA`), it does not come back as RGBA.
+- **Grayscale is luminance-only.** `--grayscale` converts to mode `L`, or `LA` when the image has transparency, so a transparent PNG stays transparent. It composes with `--rotate`, `--watermark`, and `--format` — with a watermark the output stays grayscale (`L`/`LA`), it does not come back as RGBA. It works on every input mode, including LAB TIFFs.
 - **Center-crop gives exact dimensions.** `--crop` trims the longer side to match the `--width` × `--height` aspect ratio, then resizes to exactly that size — a 1600×1200 photo with `--width 800 --height 800 --crop` comes out 800×800 instead of fitting inside the box at 800×600. Cropping happens after rotation, so `--rotate` + `--crop` crops the rotated image. It needs both `--width` and `--height` (it cannot combine with `--max-dimension`). Without `--upscale`, a target larger than the cropped image keeps the cropped size — the crop still applies, the image is just not enlarged. It composes with `--grayscale`, `--watermark`, and `--format`. `--crop-position` chooses which part survives the crop: `center` (the default) trims both sides equally, `top`/`bottom`/`left`/`right` keep that edge, and the four corners anchor both axes — only the axis being trimmed is affected, so `top` on a landscape photo still centers horizontally. The `done:` line reports the input file's true original size even when the crop (or rotation) changed the dimensions first.
 - **An output folder inside the input folder is never re-processed.** With `--recursive` and `--out photos/resized`, repeat runs only process the originals — the previous run's outputs (and any stray files inside the output folder) are excluded, so outputs are never re-compressed and no nested `resized/resized/` appears.
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP. If `--quality` is set explicitly on a PNG (or GIF/BMP/TIFF) run, the `done:` line notes that it was ignored for that lossless format instead of failing; without `--quality` the line stays silent.
@@ -163,7 +173,7 @@ python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
 - **Lossy re-compression.** JPEG/WebP output is re-encoded, so quality degrades slightly on every run. Keep your originals (the default behaviour does exactly that).
 - **PNG compression is modest.** PNG is lossless, so `--quality` does nothing for PNG and the size reduction is small compared with JPEG.
 - **Very large images load fully into memory.** A gigapixel-class image can use a lot of RAM; there is no streaming or tiling.
-- **Metadata is mostly dropped.** EXIF orientation is applied, but other EXIF/IPTC/XMP metadata is not copied to the output.
+- **Metadata is mostly dropped.** EXIF orientation is applied, but other EXIF/IPTC/XMP metadata is not copied to the output. One exception: an ICC profile survives in PNG output (Pillow carries it over on save). `--strip-metadata` guarantees a clean output — it removes EXIF, the ICC profile, PNG text chunks, and DPI — while still honouring EXIF orientation first.
 - **Resizing is single-threaded.** Large batches are processed one image at a time.
 
 ## License
