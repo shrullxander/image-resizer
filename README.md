@@ -119,6 +119,15 @@ still honoured first, so the image comes out the right way up:
 python resize.py photo.jpg --width 800 --strip-metadata
 ```
 
+Add a solid border around the resized image (`WIDTHxCOLOR` — width in
+pixels per side, colour as a name or hex; the output grows by twice the
+width in each dimension):
+
+```bash
+python resize.py photo.jpg --width 800 --border 10xred
+python resize.py photo.jpg --width 800 --border 20x#000000
+```
+
 ### Options
 
 | Option | Description |
@@ -142,6 +151,7 @@ python resize.py photo.jpg --width 800 --strip-metadata
 | `--crop` | Center-crop to the `--width` × `--height` aspect ratio before resizing, so the output is exactly `--width` × `--height` (needs both `--width` and `--height`) |
 | `--crop-position POS` | Which part of the image the crop keeps: `center` (default), an edge (`top`, `bottom`, `left`, `right`), or a corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`) — needs `--crop` |
 | `--strip-metadata` | Strip all metadata from the output: EXIF, ICC profile, PNG text chunks, and DPI. EXIF orientation is still honoured first, so the image comes out the right way up. Without it, whatever Pillow carries over on save is kept (an ICC profile survives in PNG output, for example) |
+| `--border WIDTHxCOLOR` | Add a solid border of WIDTH pixels (1–1000) on every side after resizing; COLOR is a colour name (`red`), `#RGB`/`#RRGGBB`/`#RRGGBBAA` hex, or bare `RRGGBB`. Output dimensions grow by `2×WIDTH`; on grayscale output the border uses the colour's luminance |
 
 ### Defaults worth knowing
 

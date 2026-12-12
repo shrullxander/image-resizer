@@ -1049,8 +1049,8 @@ def main() -> int:
               r.stdout.strip())
 
         r = run("--version")
-        check("--version reports 1.10.0",
-              r.returncode == 0 and "1.10.0" in r.stdout, r.stdout.strip())
+        check("--version reports 1.11.0",
+              r.returncode == 0 and "1.11.0" in r.stdout, r.stdout.strip())
 
         # --- fix: colour-space modes (LAB/HSV/YCbCr/RGBX/RGBa) --------
         # A LAB TIFF failed outright for PNG/GIF/BMP output ("cannot
@@ -1083,6 +1083,62 @@ def main() -> int:
         check("fix: LAB tiff -> jpg still works",
               r.returncode == 0
               and size_of(out / "lab.jpg") == (100, 75), r.stderr.strip())
+
+        # --- --border WIDTHxCOLOR (2026-12-12) -------------------------
+        src = tmp / "border-src.png"
+        Image.new("RGB", (100, 50), (0, 0, 255)).save(src)
+        out = tmp / "border-out"
+        r = run(src, "--width", 50, "--border", "10xred", "--out", out)
+        check("border: output grows by 2*width each dimension",
+              r.returncode == 0 and size_of(out / "border-src.png") == (70, 45)
+              and "border 10px" in r.stdout, r.stdout + r.stderr)
+        with Image.open(out / "border-src.png") as bim:
+            check("border: corners are the border colour, centre is image",
+                  bim.getpixel((0, 0)) == (255, 0, 0)
+                  and bim.getpixel((69, 44)) == (255, 0, 0)
+                  and bim.getpixel((35, 22)) == (0, 0, 255))
+        for spec, name in (("5x#00ff00", "hex"), ("5x00ff00", "bare hex"),
+                           ("5x#0f0", "short hex")):
+            out = tmp / f"border-{name.replace(' ', '-')}"
+            r = run(src, "--width", 50, "--border", spec, "--out", out)
+            with Image.open(out / "border-src.png") as bim:
+                px = bim.getpixel((0, 0))
+            check(f"border: {name} colour", r.returncode == 0
+                  and px == (0, 255, 0), f"{px} {r.stderr}")
+        out = tmp / "border-gray"
+        r = run(src, "--width", 50, "--grayscale", "--border", "4xred",
+                "--out", out)
+        with Image.open(out / "border-src.png") as bim:
+            check("border: grayscale stays grayscale (luminance border)",
+                  r.returncode == 0 and bim.mode == "L"
+                  and bim.size == (58, 33) and bim.getpixel((0, 0)) == 76,
+                  f"{bim.mode} {bim.size}")
+        alpha_src = tmp / "border-alpha.png"
+        Image.new("RGBA", (40, 40), (0, 0, 255, 128)).save(alpha_src)
+        out = tmp / "border-alpha-out"
+        r = run(alpha_src, "--width", 20, "--border", "2x#ff000080",
+                "--out", out)
+        with Image.open(out / "border-alpha.png") as bim:
+            check("border: RGBA keeps alpha, translucent border colour",
+                  r.returncode == 0 and bim.mode == "RGBA"
+                  and bim.getpixel((0, 0)) == (255, 0, 0, 128),
+                  f"{bim.mode}")
+        for bad in ("10", "0xred", "-5xred", "10xnotacolour", "xred",
+                    "10x", "1001xred", "1.5xred"):
+            r = run(src, "--width", 50, "--border", bad,
+                    "--out", tmp / "border-bad")
+            check(f"border: invalid {bad!r} refused",
+                  r.returncode == 2 and "--border" in r.stderr,
+                  f"rc={r.returncode} {r.stderr.strip()}")
+        # --- fix: empty watermark silently ignored ---------------------
+        for wm in ("", "   "):
+            r = run(src, "--width", 50, "--watermark", wm,
+                    "--watermark-position", "top-left",
+                    "--out", tmp / "wm-empty")
+            check(f"fix: empty watermark {wm!r} refused",
+                  r.returncode == 2 and "--watermark must not be empty" in r.stderr,
+                  f"rc={r.returncode} {r.stderr.strip()}")
+
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

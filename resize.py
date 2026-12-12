@@ -13,6 +13,7 @@ Usage:
     python resize.py photo.jpg --width 800 --height 800 --crop
     python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
     python resize.py photo.jpg --width 800 --strip-metadata
+    python resize.py photo.jpg --width 800 --border 10xred
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -68,6 +69,12 @@ Behaviour:
   when --crop or --rotate changed the dimensions first: a 1600x1200
   photo cropped to a square reports "1600x1200 -> 800x800", not the
   cropped 1200x1200 as its original size.
+- --border WIDTHxCOLOR adds a solid border of WIDTH pixels on every
+  side after resizing (so the output is the resized size plus twice
+  the border width in each dimension). COLOR is a colour name
+  (red, white, ...), #RGB / #RRGGBB / #RRGGBBAA hex, or bare RRGGBB.
+  On a grayscale image the border is drawn in the colour's luminance,
+  so --grayscale output stays grayscale.
 - With a folder input, an --out directory inside the input folder is
   excluded from the inputs, so repeat --recursive runs never
   re-process their own outputs.
@@ -82,9 +89,9 @@ import os
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 
@@ -254,6 +261,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "top-right, bottom-left, bottom-right); needs --crop",
     )
     parser.add_argument(
+        "--border",
+        type=str,
+        default=None,
+        metavar="WIDTHxCOLOR",
+        help="add a solid border around the resized image, e.g. "
+        "--border 10xred or --border 20x#000000 (WIDTH pixels on every "
+        "side; COLOR is a colour name or #RGB/#RRGGBB/#RRGGBBAA hex; "
+        "the output grows by twice WIDTH in each dimension)",
+    )
+    parser.add_argument(
         "--watermark-position",
         type=str,
         default=None,
@@ -320,6 +337,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.watermark_opacity = 50
     if not 0 <= args.watermark_opacity <= 100:
         parser.error("--watermark-opacity must be between 0 and 100")
+    # An empty/whitespace watermark used to pass validation and then
+    # silently do nothing (process_image checks `if args.watermark:`),
+    # even with --watermark-position given. Refuse it up front.
+    if args.watermark is not None and not args.watermark.strip():
+        parser.error("--watermark must not be empty")
+    args.border_width = 0
+    args.border_color = None
+    if args.border is not None:
+        try:
+            args.border_width, args.border_color = parse_border(args.border)
+        except ValueError as exc:
+            parser.error(str(exc))
     return args
 
 
@@ -356,6 +385,81 @@ def target_size(
     if scale >= 1 and not _allow_upscale(args):
         return orig_w, orig_h
     return max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
+
+
+def parse_border(value: str) -> tuple[int, tuple[int, int, int, int]]:
+    """Parse --border WIDTHxCOLOR into (width, RGBA colour).
+
+    WIDTH is a positive integer (1-1000 px per side). COLOR is a
+    colour name Pillow knows (red, white, ...), #RGB / #RRGGBB /
+    #RRGGBBAA hex, or bare RRGGBB hex. Raises ValueError with a
+    user-facing message on anything else.
+    """
+    width_text, sep, color_text = value.partition("x")
+    if not sep or not width_text.strip() or not color_text.strip():
+        raise ValueError(
+            f"invalid --border {value!r}: expected WIDTHxCOLOR, "
+            "e.g. 10xred or 20x#000000"
+        )
+    try:
+        width = int(width_text.strip())
+    except ValueError:
+        raise ValueError(
+            f"invalid --border {value!r}: width must be a whole number "
+            "of pixels, e.g. 10xred"
+        ) from None
+    if not 1 <= width <= 1000:
+        raise ValueError(
+            f"invalid --border {value!r}: width must be between 1 and "
+            "1000 pixels"
+        )
+    color_text = color_text.strip()
+    candidate = color_text
+    if len(candidate) == 6 and all(
+        c in "0123456789abcdefABCDEF" for c in candidate
+    ):
+        candidate = "#" + candidate  # bare RRGGBB
+    try:
+        rgba = ImageColor.getcolor(candidate, "RGBA")
+    except (ValueError, SyntaxError):
+        raise ValueError(
+            f"invalid --border {value!r}: unknown colour "
+            f"{color_text!r} (use a name like red, or #RRGGBB hex)"
+        ) from None
+    return width, rgba
+
+
+def apply_border(
+    img: Image.Image, width: int, color: tuple[int, int, int, int]
+) -> Image.Image:
+    """Add a solid `width`-px border of `color` (RGBA) on every side.
+
+    The fill is converted to the image's mode: grayscale (L/LA) gets
+    the colour's luminance so --grayscale output stays grayscale,
+    palette/exotic modes go through RGB/RGBA first (a palette index
+    cannot name an arbitrary border colour), CMYK gets the CMYK
+    conversion of the colour.
+    """
+    if img.mode in ("L", "LA"):
+        lum = Image.new("RGB", (1, 1), color[:3]).convert("L").getpixel((0, 0))
+        fill = lum if img.mode == "L" else (lum, color[3])
+        return ImageOps.expand(img, border=width, fill=fill)
+    if img.mode == "CMYK":
+        fill = Image.new("RGB", (1, 1), color[:3]).convert("CMYK").getpixel((0, 0))
+        return ImageOps.expand(img, border=width, fill=fill)
+    if img.mode == "RGBA":
+        return ImageOps.expand(img, border=width, fill=color)
+    if img.mode == "RGB":
+        return ImageOps.expand(img, border=width, fill=color[:3])
+    # P / PA / I / F / LAB / HSV / ...: normalise, keeping alpha when
+    # the image has any (or the border colour itself is translucent).
+    has_alpha = img.mode in ("PA", "RGBa") or (
+        img.mode == "P" and "transparency" in img.info
+    ) or color[3] < 255
+    img = img.convert("RGBA" if has_alpha else "RGB")
+    return ImageOps.expand(
+        img, border=width, fill=color if has_alpha else color[:3]
+    )
 
 
 def apply_watermark(
@@ -573,6 +677,11 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
                 # out as an RGBA PNG. Convert back, keeping LA when
                 # the greyscale image had transparency.
                 img = img.convert("LA" if grayscale_alpha else "L")
+
+        border_width = getattr(args, "border_width", 0) or 0
+        if border_width:
+            img = apply_border(img, border_width, args.border_color)
+            new_w, new_h = img.size
 
         fmt = args.output_format
         if fmt is None:
@@ -843,8 +952,12 @@ def main(argv: list[str] | None = None) -> int:
         metadata_note = (
             ", metadata stripped" if getattr(args, "strip_metadata", False) else ""
         )
+        border_note = (
+            f", border {args.border_width}px"
+            if getattr(args, "border_width", 0) else ""
+        )
         print(f"done: {img_path.name}{renamed}: {orig_w}x{orig_h} -> {new_w}x{new_h}"
-              f"{size_note}{changed}{quality_note}{metadata_note}")
+              f"{size_note}{changed}{quality_note}{metadata_note}{border_note}")
         processed += 1
 
     print(f"\n{processed} image(s) processed"
