@@ -14,6 +14,10 @@ Usage:
     python resize.py photo.jpg --width 800 --height 800 --crop --crop-position top
     python resize.py photo.jpg --width 800 --strip-metadata
     python resize.py photo.jpg --width 800 --border 10xred
+    python resize.py photo.jpg --width 800 --blur 2.5
+    python resize.py photo.jpg --width 800 --sharpen 150
+    python resize.py photo.jpg --width 800 --flip
+    python resize.py photo.jpg --width 800 --mirror
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -53,7 +57,8 @@ Behaviour:
   including LAB TIFFs: Pillow cannot convert LAB straight to L, so
   the image goes through RGB first.
 - --strip-metadata removes all metadata from the output: EXIF, the
-  ICC profile, PNG text chunks, and DPI. EXIF orientation is still
+  ICC profile, PNG text chunks, DPI, embedded comments (JPEG/GIF),
+  and XMP. EXIF orientation is still
   honoured first (the image comes out the right way up), and the
   strip happens after that, just before saving. Without the flag the
   output keeps whatever Pillow carries over on save — an ICC
@@ -69,6 +74,23 @@ Behaviour:
   when --crop or --rotate changed the dimensions first: a 1600x1200
   photo cropped to a square reports "1600x1200 -> 800x800", not the
   cropped 1200x1200 as its original size.
+- --blur RADIUS applies a Gaussian blur (radius in pixels, >0 to 100)
+  and --sharpen STRENGTH applies an unsharp mask (strength is the
+  unsharp percent, 1-500, at a fixed radius of 2 px and threshold 3).
+  Both run after resizing (and after --grayscale), before the
+  watermark and border, so those stay sharp; they can be combined
+  (blur first, then sharpen) and work in batch mode. The alpha
+  channel is preserved untouched. Modes Pillow cannot filter
+  (palette, LAB, HSV, bilevel, integer/float) are normalised first
+  (palette/LAB/HSV to RGB/RGBA, bilevel/integer/float to L).
+- --flip mirrors the image top-to-bottom (vertical flip) and
+  --mirror mirrors it left-to-right (horizontal flip). Pipeline
+  order: EXIF orientation, then --rotate, then --flip/--mirror,
+  then --crop, then resizing, grayscale, --blur/--sharpen,
+  watermark, and border — so --crop-position anchors to the
+  flipped/mirrored image, and the watermark/border are never
+  flipped. Both together equal a 180° rotation. The flips are exact
+  (no resampling) and preserve alpha and palette transparency.
 - --border WIDTHxCOLOR adds a solid border of WIDTH pixels on every
   side after resizing (so the output is the resized size plus twice
   the border width in each dimension). COLOR is a colour name
@@ -85,13 +107,14 @@ Requires Python 3.10+ and Pillow (see requirements.txt).
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 
@@ -236,6 +259,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "transparency is preserved for images that have it)",
     )
     parser.add_argument(
+        "--flip",
+        action="store_true",
+        help="flip vertically (top-to-bottom mirror) after --rotate "
+        "and before --crop/resizing; combining --flip --mirror "
+        "equals a 180-degree rotation",
+    )
+    parser.add_argument(
+        "--mirror",
+        action="store_true",
+        help="mirror horizontally (left-to-right flip) after --rotate "
+        "and before --crop/resizing; combining --flip --mirror "
+        "equals a 180-degree rotation",
+    )
+    parser.add_argument(
         "--strip-metadata",
         action="store_true",
         help="strip all metadata from the output: EXIF, ICC profile, "
@@ -271,6 +308,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "the output grows by twice WIDTH in each dimension)",
     )
     parser.add_argument(
+        "--blur",
+        type=float,
+        default=None,
+        metavar="RADIUS",
+        help="apply a Gaussian blur of this radius in pixels after "
+        "resizing (>0 to 100, e.g. --blur 2.5)",
+    )
+    parser.add_argument(
+        "--sharpen",
+        type=int,
+        default=None,
+        metavar="STRENGTH",
+        help="sharpen after resizing with an unsharp mask; STRENGTH "
+        "is the unsharp percent, 1-500 (e.g. --sharpen 150; radius "
+        "2 px, threshold 3)",
+    )
+    parser.add_argument(
         "--watermark-position",
         type=str,
         default=None,
@@ -304,6 +358,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-dimension must be a positive integer")
     if args.quality is not None and not 1 <= args.quality <= 100:
         parser.error("--quality must be between 1 and 100")
+    if args.blur is not None and not (math.isfinite(args.blur) and 0 < args.blur <= 100):
+        parser.error("--blur must be a radius greater than 0 and at most 100")
+    if args.sharpen is not None and not 1 <= args.sharpen <= 500:
+        parser.error("--sharpen must be between 1 and 500")
     # Remember whether --quality was given explicitly: the done line
     # shows it then (", quality 80"), and notes when a lossless
     # format ignored it. Unset keeps the old default, 85.
@@ -462,6 +520,52 @@ def apply_border(
     )
 
 
+def apply_filters(
+    img: Image.Image, blur: float | None, sharpen: int | None
+) -> Image.Image:
+    """Apply --blur (Gaussian) then --sharpen (unsharp mask) to img.
+
+    Pillow cannot filter palette (P/PA), colour-space (LAB/HSV/YCbCr),
+    bilevel ("1"), or integer/float (I/F) images ("image has wrong
+    mode"), so those are normalised first: palette/colour-space to
+    RGB (RGBA when the image carries transparency), bilevel and
+    integer/float to L. Bilevel was missing from this list, so
+    --blur/--sharpen on a 1-bit PNG/BMP failed outright. The alpha
+    channel of RGBA/LA images is split off and re-attached untouched,
+    so blurring does not soften the transparency edge or bleed the
+    colours of fully transparent pixels into the visible image, and
+    sharpening does not put a fringe on the alpha edge. Grayscale
+    (L/LA) stays grayscale; CMYK is filtered channel-wise as-is.
+    """
+    if img.mode == "P":
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+    elif img.mode == "PA":
+        img = img.convert("RGBA")
+    elif img.mode in ("LAB", "HSV", "YCbCr"):
+        img = img.convert("RGB")
+    elif img.mode in ("1", "I", "F"):
+        img = img.convert("L")
+    elif img.mode == "RGBa":
+        img = img.convert("RGBA")
+
+    alpha = None
+    if img.mode in ("RGBA", "LA"):
+        alpha = img.split()[-1]
+        img = img.convert("RGB" if img.mode == "RGBA" else "L")
+
+    if blur is not None:
+        img = img.filter(ImageFilter.GaussianBlur(blur))
+    if sharpen is not None:
+        img = img.filter(
+            ImageFilter.UnsharpMask(radius=2, percent=sharpen, threshold=3)
+        )
+
+    if alpha is not None:
+        img = img.convert("RGBA" if img.mode == "RGB" else "LA")
+        img.putalpha(alpha)
+    return img
+
+
 def apply_watermark(
     img: Image.Image, text: str, position: str = "bottom-right", opacity: int = 50
 ) -> Image.Image:
@@ -537,6 +641,20 @@ def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
     return img.rotate(-deg, expand=True, resample=Image.BICUBIC)
 
 
+def flip_mirror(img: Image.Image, flip: bool, mirror: bool) -> Image.Image:
+    """Apply --flip (top-to-bottom) and/or --mirror (left-to-right).
+
+    Transpose-based, so exact for every mode (palette indices and
+    alpha move with their pixels, nothing is resampled). Both
+    together equal a 180° rotation.
+    """
+    if flip:
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)
+    if mirror:
+        img = img.transpose(Image.FLIP_LEFT_RIGHT)
+    return img
+
+
 def center_crop(
     img: Image.Image, target_w: int, target_h: int, position: str = "center"
 ) -> Image.Image:
@@ -606,14 +724,17 @@ def to_grayscale(img: Image.Image) -> Image.Image:
 def strip_metadata(img: Image.Image) -> Image.Image:
     """Remove all metadata from img, in place, before saving.
 
-    Drops EXIF, the ICC profile, DPI, and any PNG text chunks
-    (im.text). Pixel data and the "transparency" entry a palette
-    image needs are untouched. Call this after exif_transpose has
+    Drops EXIF, the ICC profile, DPI, any PNG text chunks
+    (im.text), embedded comments, and XMP. The comment/XMP entries
+    matter: Pillow carries img.info["comment"] over on save, so a
+    JPEG or GIF comment (which can hold anything) used to survive
+    --strip-metadata untouched. Pixel data and the "transparency"
+    entry a palette image needs are untouched. Call this after exif_transpose has
     already applied the orientation, and just before save(), so no
     later step can re-attach anything — resize/rotate/crop/convert
     all copy img.info forward.
     """
-    for key in ("exif", "icc_profile", "dpi"):
+    for key in ("exif", "icc_profile", "dpi", "comment", "xmp"):
         img.info.pop(key, None)
     text = getattr(img, "text", None)
     if isinstance(text, dict):
@@ -649,6 +770,14 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         # dimensions (a 1600x1200 photo rotated 90° is 1200x1600).
         if getattr(args, "rotate", 0):
             img = rotate_image(img, args.rotate)
+        # Flip/mirror are orientation transforms like rotation, so
+        # they run right after it and before cropping: --crop-position
+        # anchors to the flipped image, and the watermark/border
+        # added later are never flipped.
+        if getattr(args, "flip", False) or getattr(args, "mirror", False):
+            img = flip_mirror(
+                img, getattr(args, "flip", False), getattr(args, "mirror", False)
+            )
         # Crop after rotation, before resizing: --width/--height describe
         # the cropped image, so the output ends up exactly that size.
         if getattr(args, "crop", False):
@@ -666,6 +795,13 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         if getattr(args, "grayscale", False):
             img = to_grayscale(img)
             grayscale_alpha = img.mode == "LA"
+
+        blur = getattr(args, "blur", None)
+        sharpen = getattr(args, "sharpen", None)
+        if blur is not None or sharpen is not None:
+            # After resizing/grayscale, before watermark/border, so
+            # the watermark text and border stay sharp.
+            img = apply_filters(img, blur, sharpen)
 
         if args.watermark:
             img = apply_watermark(
@@ -956,8 +1092,18 @@ def main(argv: list[str] | None = None) -> int:
             f", border {args.border_width}px"
             if getattr(args, "border_width", 0) else ""
         )
+        flip_note = ""
+        if getattr(args, "flip", False):
+            flip_note += ", flipped"
+        if getattr(args, "mirror", False):
+            flip_note += ", mirrored"
+        filter_note = ""
+        if getattr(args, "blur", None) is not None:
+            filter_note += f", blur {args.blur:g}"
+        if getattr(args, "sharpen", None) is not None:
+            filter_note += f", sharpen {args.sharpen}"
         print(f"done: {img_path.name}{renamed}: {orig_w}x{orig_h} -> {new_w}x{new_h}"
-              f"{size_note}{changed}{quality_note}{metadata_note}{border_note}")
+              f"{size_note}{changed}{quality_note}{metadata_note}{border_note}{filter_note}{flip_note}")
         processed += 1
 
     print(f"\n{processed} image(s) processed"

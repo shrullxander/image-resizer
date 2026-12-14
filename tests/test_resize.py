@@ -1049,8 +1049,8 @@ def main() -> int:
               r.stdout.strip())
 
         r = run("--version")
-        check("--version reports 1.11.0",
-              r.returncode == 0 and "1.11.0" in r.stdout, r.stdout.strip())
+        check("--version reports 1.13.0",
+              r.returncode == 0 and "1.13.0" in r.stdout, r.stdout.strip())
 
         # --- fix: colour-space modes (LAB/HSV/YCbCr/RGBX/RGBa) --------
         # A LAB TIFF failed outright for PNG/GIF/BMP output ("cannot
@@ -1138,6 +1138,276 @@ def main() -> int:
             check(f"fix: empty watermark {wm!r} refused",
                   r.returncode == 2 and "--watermark must not be empty" in r.stderr,
                   f"rc={r.returncode} {r.stderr.strip()}")
+
+        # --- --blur / --sharpen filters (2026-12-13) -------------------
+        # Hard vertical edge: grey 100 left of x=50, grey 160 right.
+        edge = tmp / "edge.png"
+        edge_im = Image.new("RGB", (100, 50))
+        epx = edge_im.load()
+        for y in range(50):
+            for x in range(100):
+                epx[x, y] = (100, 100, 100) if x < 50 else (160, 160, 160)
+        edge_im.save(edge)
+
+        out = tmp / "blur-out"
+        r = run(edge, "--width", 100, "--blur", 5, "--out", out)
+        with Image.open(out / "edge.png") as bim:
+            blur_far = bim.getpixel((0, 25))[0]
+            blur_edge = bim.getpixel((49, 25))[0]
+        check("blur: edge softens to intermediate grey, far side unchanged",
+              r.returncode == 0 and size_of(out / "edge.png") == (100, 50)
+              and blur_far == 100 and 100 < blur_edge < 160
+              and ", blur 5" in r.stdout,
+              f"far={blur_far} edge={blur_edge} {r.stdout} {r.stderr}")
+        out = tmp / "blur-frac"
+        r = run(edge, "--width", 50, "--blur", "2.5", "--out", out)
+        check("blur: fractional radius + resize downscale",
+              r.returncode == 0 and size_of(out / "edge.png") == (50, 25)
+              and ", blur 2.5" in r.stdout, r.stdout + r.stderr)
+
+        out = tmp / "sharpen-out"
+        r = run(edge, "--width", 100, "--sharpen", 200, "--out", out)
+        with Image.open(out / "edge.png") as sim:
+            sharp_left = sim.getpixel((49, 25))[0]
+            sharp_right = sim.getpixel((50, 25))[0]
+            sharp_far = sim.getpixel((0, 25))[0]
+        check("sharpen: unsharp overshoot at the edge, flat area unchanged",
+              r.returncode == 0 and sharp_left < 100 and sharp_right > 160
+              and sharp_far == 100 and ", sharpen 200" in r.stdout,
+              f"left={sharp_left} right={sharp_right} far={sharp_far} "
+              f"{r.stdout} {r.stderr}")
+
+        out = tmp / "blur-sharpen"
+        r = run(edge, "--width", 100, "--blur", 2, "--sharpen", 150,
+                "--out", out)
+        check("blur + sharpen combine (blur first, then sharpen)",
+              r.returncode == 0 and size_of(out / "edge.png") == (100, 50)
+              and ", blur 2, sharpen 150" in r.stdout,
+              r.stdout + r.stderr)
+
+        out = tmp / "blur-batch"
+        r = run(BATCH, "--width", 200, "--blur", 3, "--out", out)
+        check("blur: batch mode, note on every done line",
+              r.returncode == 0 and "3 image(s) processed" in r.stdout
+              and r.stdout.count(", blur 3") == 3, r.stdout + r.stderr)
+
+        out = tmp / "blur-gray"
+        r = run(edge, "--width", 100, "--grayscale", "--blur", 5,
+                "--out", out)
+        check("blur + grayscale stays mode L",
+              r.returncode == 0 and mode_of(out / "edge.png") == "L",
+              r.stderr.strip())
+
+        # Alpha is preserved untouched: only the colour channels blur.
+        alpha_edge = tmp / "alpha-edge.png"
+        ae = Image.new("RGBA", (100, 50))
+        apx = ae.load()
+        for y in range(50):
+            for x in range(100):
+                apx[x, y] = ((0, 0, 0, 0) if x < 50 else (255, 255, 255, 255))
+        ae.save(alpha_edge)
+        out = tmp / "blur-alpha"
+        r = run(alpha_edge, "--width", 100, "--blur", 5, "--out", out)
+        with Image.open(out / "alpha-edge.png") as aim:
+            a_left = aim.getpixel((49, 25))
+            a_right = aim.getpixel((50, 25))
+        check("blur: RGBA alpha edge preserved, colours blurred",
+              r.returncode == 0 and aim.mode == "RGBA"
+              and a_left[3] == 0 and a_right[3] == 255
+              and 0 < a_left[0] < 255,
+              f"left={a_left} right={a_right} {r.stderr}")
+
+        # Modes Pillow cannot filter are normalised, not failed:
+        # palette PNG and LAB TIFF both blur fine.
+        out = tmp / "blur-palette"
+        r = run(INPUT / "palette.gif", "--width", 200, "--blur", 3,
+                "--format", "png", "--out", out)
+        check("blur: palette gif normalised and blurred",
+              r.returncode == 0 and (out / "palette.png").exists()
+              and mode_of(out / "palette.png") in ("RGB", "RGBA"),
+              r.stderr.strip())
+        out = tmp / "blur-lab"
+        r = run(lab, "--width", 100, "--sharpen", 150, "--format", "png",
+                "--out", out)
+        check("sharpen: LAB tiff normalised and sharpened",
+              r.returncode == 0 and size_of(out / "lab.png") == (100, 75),
+              r.stderr.strip())
+
+        for flag, bad in (("--blur", "0"), ("--blur", "-1"),
+                          ("--blur", "101"), ("--blur", "nan"),
+                          ("--blur", "inf"), ("--blur", "abc"),
+                          ("--sharpen", "0"), ("--sharpen", "-5"),
+                          ("--sharpen", "501"), ("--sharpen", "1.5")):
+            r = run(edge, "--width", 50, flag, bad,
+                    "--out", tmp / "filter-bad")
+            check(f"filter: invalid {flag} {bad} refused",
+                  r.returncode == 2 and flag in r.stderr,
+                  f"rc={r.returncode} {r.stderr.strip()}")
+
+        # --- fix: --strip-metadata left embedded comments behind -------
+        # Pillow carries img.info["comment"] over on save, so a JPEG
+        # or GIF comment survived --strip-metadata untouched even
+        # though EXIF/ICC/DPI were removed. Same for WebP XMP when
+        # the image is not resized.
+        comment_jpg = tmp / "comment.jpg"
+        Image.new("RGB", (100, 80), (10, 20, 30)).save(
+            comment_jpg, comment=b"secret comment")
+        out = tmp / "comment-keep"
+        r = run(comment_jpg, "--width", 50, "--out", out)
+        with Image.open(out / "comment.jpg") as cim:
+            kept = cim.info.get("comment")
+        check("fix: JPEG comment kept by default",
+              r.returncode == 0 and kept == b"secret comment",
+              f"comment={kept!r} {r.stderr}")
+        out = tmp / "comment-strip"
+        r = run(comment_jpg, "--width", 50, "--strip-metadata",
+                "--out", out)
+        with Image.open(out / "comment.jpg") as cim:
+            stripped = cim.info.get("comment")
+        check("fix: --strip-metadata removes the JPEG comment",
+              r.returncode == 0 and stripped is None
+              and b"secret comment" not in (out / "comment.jpg").read_bytes(),
+              f"comment={stripped!r} {r.stderr}")
+
+        comment_gif = tmp / "comment.gif"
+        Image.new("P", (60, 40), 1).save(comment_gif,
+                                         comment=b"secret gif")
+        out = tmp / "comment-gif-strip"
+        r = run(comment_gif, "--width", 30, "--strip-metadata",
+                "--out", out)
+        with Image.open(out / "comment.gif") as cim:
+            gif_stripped = cim.info.get("comment")
+        check("fix: --strip-metadata removes the GIF comment",
+              r.returncode == 0 and gif_stripped is None
+              and b"secret gif" not in (out / "comment.gif").read_bytes(),
+              f"comment={gif_stripped!r} {r.stderr}")
+
+        xmp_webp = tmp / "xmp.webp"
+        Image.new("RGB", (60, 40), (1, 2, 3)).save(
+            xmp_webp, xmp=b"<x:xmpmeta>secret</x:xmpmeta>")
+        out = tmp / "xmp-strip"
+        r = run(xmp_webp, "--width", 60, "--strip-metadata", "--out", out)
+        with Image.open(out / "xmp.webp") as xim:
+            xmp_stripped = xim.info.get("xmp")
+        check("fix: --strip-metadata removes WebP XMP (no resize)",
+              r.returncode == 0 and xmp_stripped is None,
+              f"xmp={xmp_stripped!r} {r.stderr}")
+
+        # --- --flip / --mirror (2026-12-14) ---------------------------
+        # Four quadrants: TL red, TR green, BL blue, BR yellow.
+        quad = tmp / "quad.png"
+        qim = Image.new("RGB", (100, 100))
+        qpx = qim.load()
+        for y in range(100):
+            for x in range(100):
+                qpx[x, y] = ((255, 0, 0) if x < 50 else (0, 255, 0)) if y < 50 \
+                    else ((0, 0, 255) if x < 50 else (255, 255, 0))
+        qim.save(quad)
+        corners = [(25, 25), (75, 25), (25, 75), (75, 75)]  # TL TR BL BR
+        R, G, B, Y = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)
+
+        def quad_pixels(path):
+            with Image.open(path) as im:
+                w, h = im.size
+                pts = [(w // 4, h // 4), (3 * w // 4, h // 4),
+                       (w // 4, 3 * h // 4), (3 * w // 4, 3 * h // 4)]
+                return [im.convert("RGB").getpixel(c) for c in pts]
+
+        out = tmp / "flip-out"
+        r = run(quad, "--width", 100, "--flip", "--out", out)
+        check("flip: top and bottom swap, note in done line",
+              r.returncode == 0
+              and quad_pixels(out / "quad.png") == [B, Y, R, G]
+              and ", flipped" in r.stdout,
+              f"{quad_pixels(out / 'quad.png')} {r.stdout} {r.stderr}")
+
+        out = tmp / "mirror-out"
+        r = run(quad, "--width", 100, "--mirror", "--out", out)
+        check("mirror: left and right swap, note in done line",
+              r.returncode == 0
+              and quad_pixels(out / "quad.png") == [G, R, Y, B]
+              and ", mirrored" in r.stdout,
+              f"{quad_pixels(out / 'quad.png')} {r.stdout} {r.stderr}")
+
+        out = tmp / "flip-mirror-out"
+        r = run(quad, "--width", 50, "--flip", "--mirror", "--out", out)
+        check("flip + mirror = 180 rotation (and composes with resize)",
+              r.returncode == 0 and size_of(out / "quad.png") == (50, 50)
+              and quad_pixels(out / "quad.png") == [Y, B, G, R],
+              f"{quad_pixels(out / 'quad.png')} {r.stderr}")
+
+        # Alpha moves with its pixel: opaque red top, transparent bottom.
+        alpha_flip = tmp / "alpha-flip.png"
+        aim = Image.new("RGBA", (40, 40), (255, 0, 0, 255))
+        for y in range(20, 40):
+            for x in range(40):
+                aim.putpixel((x, y), (0, 0, 255, 0))
+        aim.save(alpha_flip)
+        out = tmp / "flip-alpha-out"
+        r = run(alpha_flip, "--width", 40, "--flip", "--out", out)
+        with Image.open(out / "alpha-flip.png") as fim:
+            top_px, bottom_px = fim.getpixel((20, 5)), fim.getpixel((20, 35))
+        check("flip: alpha preserved and moves with the pixel",
+              r.returncode == 0 and mode_of(out / "alpha-flip.png") == "RGBA"
+              and top_px == (0, 0, 255, 0) and bottom_px == (255, 0, 0, 255),
+              f"top={top_px} bottom={bottom_px} {r.stderr}")
+
+        # Batch + recursive: subfolder mirrored, structure kept.
+        flip_batch = tmp / "flip-batch"
+        (flip_batch / "sub").mkdir(parents=True)
+        shutil.copy(quad, flip_batch / "a.png")
+        shutil.copy(quad, flip_batch / "sub" / "b.png")
+        out = tmp / "flip-batch-out"
+        r = run(flip_batch, "--width", 100, "--mirror", "--recursive",
+                "--out", out)
+        check("mirror: batch recursive flips every image, keeps structure",
+              r.returncode == 0 and "2 image(s) processed" in r.stdout
+              and quad_pixels(out / "a.png") == [G, R, Y, B]
+              and quad_pixels(out / "sub" / "b.png") == [G, R, Y, B],
+              f"{r.stdout} {r.stderr}")
+
+        # Pipeline order: flip runs before crop, so --crop-position top
+        # keeps the flipped top (originally the blue bottom half).
+        halves = tmp / "halves.png"
+        him = Image.new("RGB", (100, 200), (255, 0, 0))
+        for y in range(100, 200):
+            for x in range(100):
+                him.putpixel((x, y), (0, 0, 255))
+        him.save(halves)
+        out = tmp / "flip-crop-out"
+        r = run(halves, "--width", 100, "--height", 100, "--crop",
+                "--crop-position", "top", "--flip", "--out", out)
+        with Image.open(out / "halves.png") as him2:
+            centre = him2.convert("RGB").getpixel((50, 50))
+        check("flip before crop: crop-position top keeps flipped top",
+              r.returncode == 0 and size_of(out / "halves.png") == (100, 100)
+              and centre == (0, 0, 255),
+              f"centre={centre} {r.stderr}")
+
+        # --- fix: bilevel (mode "1") --blur/--sharpen failed outright --
+        # apply_filters normalised palette/LAB/HSV/I/F but not bilevel,
+        # so Pillow raised "image has wrong mode" and a 1-bit PNG/BMP
+        # could not be blurred or sharpened at all.
+        bilevel = tmp / "bilevel.png"
+        bim_in = Image.new("1", (100, 50), 0)
+        for y in range(50):
+            for x in range(50, 100):
+                bim_in.putpixel((x, y), 255)
+        bim_in.save(bilevel)
+        out = tmp / "bilevel-blur-out"
+        r = run(bilevel, "--width", 100, "--blur", 5, "--out", out)
+        with Image.open(out / "bilevel.png") as bim:
+            b_far, b_edge = bim.getpixel((0, 25)), bim.getpixel((49, 25))
+        check("fix: bilevel image blurs (mode L, softened edge)",
+              r.returncode == 0 and mode_of(out / "bilevel.png") == "L"
+              and b_far == 0 and 0 < b_edge < 255,
+              f"far={b_far} edge={b_edge} {r.stdout} {r.stderr}")
+        out = tmp / "bilevel-sharpen-out"
+        r = run(bilevel, "--width", 50, "--sharpen", 150, "--out", out)
+        check("fix: bilevel image sharpens (mode L, resized)",
+              r.returncode == 0 and mode_of(out / "bilevel.png") == "L"
+              and size_of(out / "bilevel.png") == (50, 25),
+              f"{r.stdout} {r.stderr}")
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
