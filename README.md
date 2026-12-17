@@ -142,6 +142,14 @@ python resize.py photo.jpg --width 800 --blur 2.5
 python resize.py photos/ --max-dimension 1024 --sharpen 150 --out resized/
 ```
 
+Brighten or add contrast with a multiplier factor (`1.0` = unchanged,
+`0.5` = half, `2.0` = double; range `0.0`–`3.0`):
+
+```bash
+python resize.py photo.jpg --width 800 --brightness 1.2
+python resize.py photos/ --max-dimension 1024 --brightness 1.2 --contrast 1.1 --out resized/
+```
+
 Add a solid border around the resized image (`WIDTHxCOLOR` — width in
 pixels per side, colour as a name or hex; the output grows by twice the
 width in each dimension):
@@ -178,6 +186,8 @@ python resize.py photo.jpg --width 800 --border 20x#000000
 | `--strip-metadata` | Strip all metadata from the output: EXIF, ICC profile, PNG text chunks, DPI, embedded comments (JPEG/GIF), and XMP. EXIF orientation is still honoured first, so the image comes out the right way up. Without it, whatever Pillow carries over on save is kept (an ICC profile survives in PNG output, for example) |
 | `--blur RADIUS` | Gaussian blur after resizing; RADIUS in pixels, >0 to 100 (fractions allowed, e.g. `2.5`). The alpha channel is preserved untouched; palette/LAB/HSV images are normalised to RGB/RGBA first, bilevel/integer/float to `L` |
 | `--sharpen STRENGTH` | Unsharp-mask sharpening after resizing; STRENGTH is the unsharp percent, 1–500 (radius 2 px, threshold 3). Can combine with `--blur` (blur first, then sharpen) |
+| `--brightness FACTOR` | Multiply brightness after resizing; FACTOR `0.0`–`3.0` (`1.0` = unchanged, `0.5` = half as bright, `2.0` = twice as bright, `0` = black). Alpha is never enhanced; palette/LAB/HSV/bilevel/integer/float images are normalised first and CMYK goes through RGB |
+| `--contrast FACTOR` | Multiply contrast after resizing; FACTOR `0.0`–`3.0` (`1.0` = unchanged, `0` = flat mean grey, `2.0` = twice the contrast). Applied after `--brightness` |
 | `--border WIDTHxCOLOR` | Add a solid border of WIDTH pixels (1–1000) on every side after resizing; COLOR is a colour name (`red`), `#RGB`/`#RRGGBB`/`#RRGGBBAA` hex, or bare `RRGGBB`. Output dimensions grow by `2×WIDTH`; on grayscale output the border uses the colour's luminance |
 
 ### Defaults worth knowing
@@ -193,18 +203,30 @@ python resize.py photo.jpg --width 800 --border 20x#000000
   pre-existing file in the output folder is still overwritten on a
   re-run, so repeat runs stay idempotent.
 - **EXIF orientation is honoured**, so phone photos come out the right way up.
-- **Rotation happens before resizing.** `--rotate 90` turns a 1600×1200 photo into 1200×1600 first, so `--width 800` then gives 800×1067. Multiples of 90° are exact; other angles are resampled bicubic with the canvas expanded to fit (corners come out black).
-- **Flip/mirror run before cropping.** Pipeline order: EXIF orientation → `--rotate` → `--flip`/`--mirror` → `--crop` → resize → `--grayscale` → `--blur`/`--sharpen` → `--watermark` → `--border`. So `--crop-position top --flip` keeps what was originally the bottom of the photo, and watermark text is never mirrored. Both flips are exact (transpose, no resampling), preserve alpha and palette transparency, work in batch/`--recursive` mode, and are noted on the `done:` line (`, flipped`, `, mirrored`).
+- **Rotation happens before resizing.** `--rotate 90` turns a 1600×1200 photo into 1200×1600 first, so `--width 800` then gives 800×1067. Multiples of 90° are exact; other angles are resampled bicubic with the canvas expanded to fit (corners come out black, or transparent black when the image has alpha; palette images are normalised to RGB/RGBA for such rotations).
+- **Flip/mirror run before cropping.** Pipeline order: EXIF orientation → `--rotate` → `--flip`/`--mirror` → `--crop` → resize → `--grayscale` → `--brightness`/`--contrast` → `--blur`/`--sharpen` → `--watermark` → `--border`. So `--crop-position top --flip` keeps what was originally the bottom of the photo, and watermark text is never mirrored. Both flips are exact (transpose, no resampling), preserve alpha and palette transparency, work in batch/`--recursive` mode, and are noted on the `done:` line (`, flipped`, `, mirrored`).
 - **Grayscale is luminance-only.** `--grayscale` converts to mode `L`, or `LA` when the image has transparency, so a transparent PNG stays transparent. It composes with `--rotate`, `--watermark`, and `--format` — with a watermark the output stays grayscale (`L`/`LA`), it does not come back as RGBA. It works on every input mode, including LAB TIFFs.
 - **Center-crop gives exact dimensions.** `--crop` trims the longer side to match the `--width` × `--height` aspect ratio, then resizes to exactly that size — a 1600×1200 photo with `--width 800 --height 800 --crop` comes out 800×800 instead of fitting inside the box at 800×600. Cropping happens after rotation, so `--rotate` + `--crop` crops the rotated image. It needs both `--width` and `--height` (it cannot combine with `--max-dimension`). Without `--upscale`, a target larger than the cropped image keeps the cropped size — the crop still applies, the image is just not enlarged. It composes with `--grayscale`, `--watermark`, and `--format`. `--crop-position` chooses which part survives the crop: `center` (the default) trims both sides equally, `top`/`bottom`/`left`/`right` keep that edge, and the four corners anchor both axes — only the axis being trimmed is affected, so `top` on a landscape photo still centers horizontally. The `done:` line reports the input file's true original size even when the crop (or rotation) changed the dimensions first.
 - **An output folder inside the input folder is never re-processed.** With `--recursive` and `--out photos/resized`, repeat runs only process the originals — the previous run's outputs (and any stray files inside the output folder) are excluded, so outputs are never re-compressed and no nested `resized/resized/` appears.
 - **PNG output is saved with `optimize=True`**; `--quality` only affects JPEG and WebP. If `--quality` is set explicitly on a PNG (or GIF/BMP/TIFF) run, the `done:` line notes that it was ignored for that lossless format instead of failing; without `--quality` the line stays silent.
+- **Brightness/contrast are multipliers, applied after resizing.**
+  `--brightness 1.2` makes every pixel 20% brighter, `--contrast 0.8`
+  pulls tones 20% toward the mean grey; `1.0` is an exact no-op (it
+  does not even change the stored mode of a palette image). They run
+  after `--grayscale` and before `--blur`/`--sharpen`,
+  `--watermark`, and `--border`, so the watermark and border keep
+  their exact colours, and brightness is applied before contrast.
+  The alpha channel is never enhanced. Modes `ImageEnhance` cannot
+  handle (palette, LAB/HSV, bilevel, integer/float) are normalised
+  first, and CMYK goes through RGB — enhancing CMYK channels
+  directly would add ink and darken instead of brighten. The
+  `done:` line notes them (`, brightness 1.2`, `, contrast 1.1`).
 - **Filters run after resizing.** `--blur`/`--sharpen` apply to the resized image (after `--grayscale`, before `--watermark`/`--border`), so a downscaled photo is blurred at its output size and the watermark/border stay sharp. The `done:` line notes them (`, blur 2.5`, `, sharpen 150`). Alpha is never blurred or sharpened — a transparent PNG keeps its exact transparency edge. Modes Pillow cannot filter (palette, LAB, HSV, bilevel, 16-bit/integer, float) are normalised first instead of failing, which can change the stored mode (a palette GIF blurred to PNG comes out RGB/RGBA; a 16-bit TIFF blurred comes out 8-bit `L`).
 - **Watermark is text-only** (no image/logo watermark, no custom font file). The text is white with a thin dark outline at 50% opacity by default, the font size scales with the image width and shrinks to fit, and the image is composited as RGBA before saving — so a palette PNG watermarked and saved as PNG comes out as RGBA PNG. `--watermark-position` and `--watermark-opacity` do nothing without `--watermark`.
 
 ## Honest limits
 
-- **Cropping keeps one rectangle.** `--crop` always cuts a single rectangle to the target aspect ratio — there is no custom crop box, freeform selection, or face detection; `--crop-position` only chooses which edge or corner that rectangle anchors to. The other image effects are `--grayscale`, `--blur`, `--sharpen`, `--flip`, and `--mirror` (plus rotation and the text watermark).
+- **Cropping keeps one rectangle.** `--crop` always cuts a single rectangle to the target aspect ratio — there is no custom crop box, freeform selection, or face detection; `--crop-position` only chooses which edge or corner that rectangle anchors to. The other image effects are `--grayscale`, `--brightness`, `--contrast`, `--blur`, `--sharpen`, `--flip`, and `--mirror` (plus rotation and the text watermark).
 - **Folders are processed recursively only with `--recursive`.** Without
   it, a folder is processed one level deep and subfolders are ignored.
   With it, the output directory mirrors the input's folder structure.

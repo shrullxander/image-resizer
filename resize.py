@@ -18,6 +18,7 @@ Usage:
     python resize.py photo.jpg --width 800 --sharpen 150
     python resize.py photo.jpg --width 800 --flip
     python resize.py photo.jpg --width 800 --mirror
+    python resize.py photo.jpg --width 800 --brightness 1.2 --contrast 1.1
 
 Behaviour:
 - Aspect ratio is always preserved. --width and --height together mean
@@ -48,7 +49,9 @@ Behaviour:
 - --rotate turns the image clockwise by the given degrees before
   resizing, so --width/--height apply to the rotated dimensions.
   Multiples of 90° are exact (no resampling); other angles are
-  resampled bicubic with the canvas expanded to fit, corners black.
+  resampled bicubic with the canvas expanded to fit, corners black
+  (transparent black when the image has alpha; palette images are
+  normalised to RGB/RGBA for such rotations).
 - --grayscale converts the output to grayscale (luminance only);
   transparency is preserved for images that have an alpha channel.
   It stays grayscale when combined with --watermark: the watermark
@@ -86,11 +89,22 @@ Behaviour:
 - --flip mirrors the image top-to-bottom (vertical flip) and
   --mirror mirrors it left-to-right (horizontal flip). Pipeline
   order: EXIF orientation, then --rotate, then --flip/--mirror,
-  then --crop, then resizing, grayscale, --blur/--sharpen,
-  watermark, and border — so --crop-position anchors to the
+  then --crop, then resizing, grayscale,
+  --brightness/--contrast, --blur/--sharpen, watermark, and border — so --crop-position anchors to the
   flipped/mirrored image, and the watermark/border are never
   flipped. Both together equal a 180° rotation. The flips are exact
   (no resampling) and preserve alpha and palette transparency.
+- --brightness FACTOR and --contrast FACTOR adjust tone by a
+  multiplier: 1.0 is unchanged, 0.5 halves it, 2.0 doubles it
+  (brightness 0 is black, contrast 0 is flat mean grey); both
+  accept 0.0-3.0. They run after resizing, --grayscale, and before
+  --blur/--sharpen, the watermark, and the border, so the watermark
+  and border keep their exact colours. Brightness is applied first,
+  then contrast. The alpha channel is never enhanced. Modes
+  ImageEnhance cannot handle (palette, LAB/HSV, bilevel,
+  integer/float) are normalised first, and CMYK goes through RGB
+  (enhancing CMYK channels directly would darken, not brighten).
+  A factor of exactly 1.0 is a no-op and preserves the mode.
 - --border WIDTHxCOLOR adds a solid border of WIDTH pixels on every
   side after resizing (so the output is the resized size plus twice
   the border width in each dimension). COLOR is a colour name
@@ -112,9 +126,10 @@ import os
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import (Image, ImageColor, ImageDraw, ImageEnhance, ImageFilter,
+                 ImageFont, ImageOps)
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif"}
 
@@ -325,6 +340,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "2 px, threshold 3)",
     )
     parser.add_argument(
+        "--brightness",
+        type=float,
+        default=None,
+        metavar="FACTOR",
+        help="multiply brightness by FACTOR after resizing "
+        "(0.0-3.0; 1.0 = unchanged, 0.5 = half as bright, "
+        "2.0 = twice as bright, 0 = black)",
+    )
+    parser.add_argument(
+        "--contrast",
+        type=float,
+        default=None,
+        metavar="FACTOR",
+        help="multiply contrast by FACTOR after resizing "
+        "(0.0-3.0; 1.0 = unchanged, 0 = flat mean grey, "
+        "2.0 = twice the contrast; applied after --brightness)",
+    )
+    parser.add_argument(
         "--watermark-position",
         type=str,
         default=None,
@@ -362,6 +395,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--blur must be a radius greater than 0 and at most 100")
     if args.sharpen is not None and not 1 <= args.sharpen <= 500:
         parser.error("--sharpen must be between 1 and 500")
+    for flag in ("brightness", "contrast"):
+        value = getattr(args, flag)
+        if value is not None and not (math.isfinite(value) and 0.0 <= value <= 3.0):
+            parser.error(f"--{flag} must be a factor between 0.0 and 3.0 "
+                         "(1.0 = unchanged)")
     # Remember whether --quality was given explicitly: the done line
     # shows it then (", quality 80"), and notes when a lossless
     # format ignored it. Unset keeps the old default, 85.
@@ -566,6 +604,51 @@ def apply_filters(
     return img
 
 
+def apply_enhance(
+    img: Image.Image, brightness: float | None, contrast: float | None
+) -> Image.Image:
+    """Apply --brightness then --contrast (multiplier factors).
+
+    1.0 (or None) leaves that adjustment out; if both are no-ops the
+    image is returned untouched, mode and palette included. The
+    alpha channel of RGBA/LA images is split off and re-attached
+    untouched, so transparency never gets brighter or more
+    contrasty. Modes ImageEnhance cannot handle are normalised
+    first, like apply_filters does: palette/colour-space to RGB
+    (RGBA with transparency), bilevel/integer/float to L. CMYK also
+    goes through RGB: enhancing its channels directly would add
+    ink, so --brightness 2 would darken instead of brighten.
+    Grayscale (L/LA) stays grayscale.
+    """
+    if brightness in (None, 1.0) and contrast in (None, 1.0):
+        return img
+    if img.mode == "P":
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+    elif img.mode == "PA":
+        img = img.convert("RGBA")
+    elif img.mode in ("LAB", "HSV", "YCbCr", "CMYK"):
+        img = img.convert("RGB")
+    elif img.mode in ("1", "I", "F"):
+        img = img.convert("L")
+    elif img.mode == "RGBa":
+        img = img.convert("RGBA")
+
+    alpha = None
+    if img.mode in ("RGBA", "LA"):
+        alpha = img.split()[-1]
+        img = img.convert("RGB" if img.mode == "RGBA" else "L")
+
+    if brightness not in (None, 1.0):
+        img = ImageEnhance.Brightness(img).enhance(brightness)
+    if contrast not in (None, 1.0):
+        img = ImageEnhance.Contrast(img).enhance(contrast)
+
+    if alpha is not None:
+        img = img.convert("RGBA" if img.mode == "RGB" else "LA")
+        img.putalpha(alpha)
+    return img
+
+
 def apply_watermark(
     img: Image.Image, text: str, position: str = "bottom-right", opacity: int = 50
 ) -> Image.Image:
@@ -626,8 +709,9 @@ def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
 
     Multiples of 90° use transpose (exact, no resampling); any other
     angle uses rotate() with the canvas expanded to fit, resampled
-    bicubic — corners come out black. 0 (or a multiple of 360) is a
-    no-op. Negative degrees rotate counter-clockwise.
+    bicubic — corners come out black (transparent black when the
+    image has alpha). 0 (or a multiple of 360) is a no-op. Negative
+    degrees rotate counter-clockwise.
     """
     deg = degrees % 360
     if deg == 0:
@@ -638,7 +722,27 @@ def rotate_image(img: Image.Image, degrees: int) -> Image.Image:
         return img.transpose(Image.ROTATE_180)
     if deg == 270:
         return img.transpose(Image.ROTATE_90)
-    return img.rotate(-deg, expand=True, resample=Image.BICUBIC)
+    # rotate()'s default fill is 0 in every channel, which is only
+    # black for RGB/L: CMYK (0,0,0,0) is white, a palette image gets
+    # whatever colour index 0 happens to be, and LAB (0,0,0) is a
+    # saturated colour — so the documented black corners came out
+    # white/red/etc. Normalise palette images (index interpolation
+    # is meaningless anyway) and pass each mode's actual black.
+    if img.mode == "P":
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+    elif img.mode == "PA":
+        img = img.convert("RGBA")
+    fill = {
+        "CMYK": (0, 0, 0, 255),
+        "LAB": (0, 128, 128),
+        "YCbCr": (0, 128, 128),
+        "RGBX": (0, 0, 0, 255),
+        "RGBa": (0, 0, 0, 0),
+        "RGBA": (0, 0, 0, 0),
+        "LA": (0, 0),
+    }.get(img.mode, 0)
+    return img.rotate(-deg, expand=True, resample=Image.BICUBIC,
+                      fillcolor=fill)
 
 
 def flip_mirror(img: Image.Image, flip: bool, mirror: bool) -> Image.Image:
@@ -795,6 +899,14 @@ def process_image(src: Path, dst: Path, args: argparse.Namespace) -> tuple[int, 
         if getattr(args, "grayscale", False):
             img = to_grayscale(img)
             grayscale_alpha = img.mode == "LA"
+
+        brightness = getattr(args, "brightness", None)
+        contrast = getattr(args, "contrast", None)
+        if brightness is not None or contrast is not None:
+            # After resizing/grayscale, before blur/sharpen,
+            # watermark, and border: filters work on the final
+            # tones, and the watermark/border keep exact colours.
+            img = apply_enhance(img, brightness, contrast)
 
         blur = getattr(args, "blur", None)
         sharpen = getattr(args, "sharpen", None)
@@ -1098,6 +1210,10 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "mirror", False):
             flip_note += ", mirrored"
         filter_note = ""
+        if getattr(args, "brightness", None) is not None:
+            filter_note += f", brightness {args.brightness:g}"
+        if getattr(args, "contrast", None) is not None:
+            filter_note += f", contrast {args.contrast:g}"
         if getattr(args, "blur", None) is not None:
             filter_note += f", blur {args.blur:g}"
         if getattr(args, "sharpen", None) is not None:

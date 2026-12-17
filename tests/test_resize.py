@@ -1049,8 +1049,8 @@ def main() -> int:
               r.stdout.strip())
 
         r = run("--version")
-        check("--version reports 1.13.0",
-              r.returncode == 0 and "1.13.0" in r.stdout, r.stdout.strip())
+        check("--version reports 1.14.0",
+              r.returncode == 0 and "1.14.0" in r.stdout, r.stdout.strip())
 
         # --- fix: colour-space modes (LAB/HSV/YCbCr/RGBX/RGBa) --------
         # A LAB TIFF failed outright for PNG/GIF/BMP output ("cannot
@@ -1408,6 +1408,203 @@ def main() -> int:
               r.returncode == 0 and mode_of(out / "bilevel.png") == "L"
               and size_of(out / "bilevel.png") == (50, 25),
               f"{r.stdout} {r.stderr}")
+
+        # --- --brightness / --contrast (2026-12-17) -------------------
+        # Multiplier factors: 1.0 unchanged, 0.5 half, 2.0 double,
+        # 0.0-3.0 accepted. Grey 100 left, grey 160 right (mean 130).
+        tone = tmp / "tone.png"
+        tone_im = Image.new("RGB", (100, 50))
+        tpx = tone_im.load()
+        for y in range(50):
+            for x in range(100):
+                tpx[x, y] = (100, 100, 100) if x < 50 else (160, 160, 160)
+        tone_im.save(tone)
+
+        def tone_pixels(path):
+            with Image.open(path) as im:
+                rgb = im.convert("RGB")
+                return rgb.getpixel((25, 25)), rgb.getpixel((75, 25))
+
+        out = tmp / "bright2"
+        r = run(tone, "--width", 100, "--brightness", "2", "--out", out)
+        check("brightness 2 doubles (clamped at 255), note in done line",
+              r.returncode == 0
+              and tone_pixels(out / "tone.png") == ((200, 200, 200),
+                                                    (255, 255, 255))
+              and ", brightness 2" in r.stdout, r.stdout + r.stderr)
+        out = tmp / "bright-half"
+        r = run(tone, "--width", 50, "--brightness", "0.5", "--out", out)
+        check("brightness 0.5 halves and composes with resize",
+              r.returncode == 0 and size_of(out / "tone.png") == (50, 25)
+              and ", brightness 0.5" in r.stdout, r.stdout + r.stderr)
+        out = tmp / "bright0"
+        r = run(tone, "--width", 100, "--brightness", "0", "--out", out)
+        check("brightness 0 is black",
+              r.returncode == 0
+              and tone_pixels(out / "tone.png") == ((0, 0, 0), (0, 0, 0)),
+              r.stderr.strip())
+        out = tmp / "bright1"
+        r = run(tone, "--width", 100, "--brightness", "1.0",
+                "--contrast", "1.0", "--out", out)
+        check("brightness/contrast 1.0 leave pixels unchanged",
+              r.returncode == 0
+              and tone_pixels(out / "tone.png") == ((100, 100, 100),
+                                                    (160, 160, 160)),
+              r.stderr.strip())
+        out = tmp / "contrast2"
+        r = run(tone, "--width", 100, "--contrast", "2", "--out", out)
+        check("contrast 2 spreads around the mean (130)",
+              r.returncode == 0
+              and tone_pixels(out / "tone.png") == ((70, 70, 70),
+                                                    (190, 190, 190))
+              and ", contrast 2" in r.stdout, r.stdout + r.stderr)
+        out = tmp / "contrast0"
+        r = run(tone, "--width", 100, "--contrast", "0", "--out", out)
+        check("contrast 0 is flat mean grey",
+              r.returncode == 0
+              and tone_pixels(out / "tone.png") == ((130, 130, 130),
+                                                    (130, 130, 130)),
+              r.stderr.strip())
+        # Brightness first, then contrast: 100/160 -> 200/255 (mean
+        # 227.5) -> contrast 0.5 gives 214/241. The reverse order
+        # would give different pixels.
+        out = tmp / "bright-contrast"
+        r = run(tone, "--width", 100, "--brightness", "2",
+                "--contrast", "0.5", "--out", out)
+        check("brightness + contrast combine (brightness first)",
+              r.returncode == 0
+              and tone_pixels(out / "tone.png") == ((214, 214, 214),
+                                                    (241, 241, 241))
+              and ", brightness 2, contrast 0.5" in r.stdout,
+              r.stdout + r.stderr)
+
+        # Alpha is never enhanced.
+        alpha_tone = tmp / "alpha-tone.png"
+        Image.new("RGBA", (100, 50), (100, 50, 200, 128)).save(alpha_tone)
+        out = tmp / "bright-alpha"
+        r = run(alpha_tone, "--width", 100, "--brightness", "2",
+                "--contrast", "1.5", "--out", out)
+        with Image.open(out / "alpha-tone.png") as aim:
+            a_px = aim.getpixel((50, 25))
+        check("brightness/contrast: RGBA alpha preserved untouched",
+              r.returncode == 0 and mode_of(out / "alpha-tone.png") == "RGBA"
+              and a_px[3] == 128 and a_px[:3] != (100, 50, 200),
+              f"px={a_px} {r.stderr}")
+
+        # Grayscale stays grayscale; border (applied after) keeps its
+        # exact colour even when the image is brightened.
+        out = tmp / "bright-gray-border"
+        r = run(tone, "--width", 100, "--grayscale", "--brightness", "1.5",
+                "--border", "5xred", "--out", out)
+        with Image.open(out / "tone.png") as gim:
+            check("brightness + grayscale + border: L, luminance border",
+                  r.returncode == 0 and gim.mode == "L"
+                  and gim.size == (110, 60) and gim.getpixel((0, 0)) == 76
+                  and gim.getpixel((30, 30)) == 150,
+                  f"{gim.mode} {gim.size} {r.stderr}")
+        out = tmp / "bright-border"
+        r = run(tone, "--width", 100, "--brightness", "0.5",
+                "--border", "5xred", "--out", out)
+        with Image.open(out / "tone.png") as bim:
+            check("brightness: border colour not enhanced (applied after)",
+                  r.returncode == 0 and bim.getpixel((0, 0)) == (255, 0, 0),
+                  r.stderr.strip())
+
+        # Modes ImageEnhance cannot handle are normalised, not failed;
+        # a 1.0 factor is a no-op that preserves palette mode.
+        pal_tone = tmp / "pal-tone.png"
+        pal_im = Image.new("P", (100, 50), 1)
+        pal_im.putpalette([255, 0, 0, 100, 100, 100] + [0, 0, 0] * 254)
+        pal_im.save(pal_tone)
+        out = tmp / "bright-palette"
+        r = run(pal_tone, "--width", 100, "--brightness", "2", "--out", out)
+        check("brightness: palette normalised to RGB and brightened",
+              r.returncode == 0 and mode_of(out / "pal-tone.png") == "RGB"
+              and tone_pixels(out / "pal-tone.png")[0] == (200, 200, 200),
+              r.stderr.strip())
+        out = tmp / "bright-palette1"
+        r = run(pal_tone, "--width", 100, "--brightness", "1", "--out", out)
+        check("brightness 1.0 preserves palette mode",
+              r.returncode == 0 and mode_of(out / "pal-tone.png") == "P",
+              r.stderr.strip())
+        out = tmp / "bright-lab"
+        r = run(lab, "--width", 100, "--brightness", "2", "--format", "png",
+                "--out", out)
+        check("brightness: LAB tiff normalised and brightened",
+              r.returncode == 0 and size_of(out / "lab.png") == (100, 75),
+              r.stderr.strip())
+        # CMYK goes through RGB: 0.5 must darken, not add ink.
+        out = tmp / "bright-cmyk"
+        r = run(cmyk, "--width", 200, "--brightness", "0.5",
+                "--format", "png", "--out", out)
+        with Image.open(out / "cmyk.png") as cim:
+            cmyk_px = cim.convert("RGB").getpixel((10, 10))
+        check("brightness: CMYK darkens via RGB (no ink added)",
+              r.returncode == 0 and cmyk_px[0] < 200,
+              f"px={cmyk_px} {r.stderr}")
+
+        # Batch + recursive, composing with flip/blur/watermark.
+        tone_batch = tmp / "tone-batch"
+        (tone_batch / "sub").mkdir(parents=True)
+        shutil.copy(tone, tone_batch / "a.png")
+        shutil.copy(tone, tone_batch / "sub" / "b.png")
+        out = tmp / "tone-batch-out"
+        r = run(tone_batch, "--width", 100, "--brightness", "2",
+                "--flip", "--blur", "1", "--watermark", "x",
+                "--recursive", "--out", out)
+        check("brightness: batch recursive, composes flip/blur/watermark",
+              r.returncode == 0 and "2 image(s) processed" in r.stdout
+              and r.stdout.count(", brightness 2") == 2
+              and (out / "sub" / "b.png").exists(), r.stdout + r.stderr)
+
+        for flag, bad in (("--brightness", "-0.1"), ("--brightness", "3.1"),
+                          ("--brightness", "nan"), ("--brightness", "inf"),
+                          ("--brightness", "abc"), ("--contrast", "-1"),
+                          ("--contrast", "3.01"), ("--contrast", "nan")):
+            r = run(tone, "--width", 50, flag, bad,
+                    "--out", tmp / "tone-bad")
+            check(f"tone: invalid {flag} {bad} refused",
+                  r.returncode == 2 and flag in r.stderr,
+                  f"rc={r.returncode} {r.stderr.strip()}")
+        out = tmp / "bright3"
+        r = run(tone, "--width", 100, "--brightness", "3",
+                "--contrast", "3", "--out", out)
+        check("brightness/contrast 3.0 (range edge) accepted",
+              r.returncode == 0, r.stderr.strip())
+
+        # --- fix: arbitrary-angle rotate corners were not black ------
+        # rotate() fills with 0 in every channel: black for RGB, but
+        # CMYK (0,0,0,0) is white and a palette image got whatever
+        # colour index 0 was (red here) — contradicting the
+        # documented black corners.
+        out = tmp / "rot45-cmyk"
+        r = run(cmyk, "--width", 100, "--rotate", 45, "--out", out)
+        with Image.open(out / "cmyk.jpg") as rim:
+            cmyk_corner = rim.convert("RGB").getpixel((2, 2))
+        check("fix: CMYK rotate 45 corners are black, not white",
+              r.returncode == 0 and all(c < 30 for c in cmyk_corner),
+              f"corner={cmyk_corner} {r.stderr}")
+        pal_rot = tmp / "pal-rot.png"
+        pal_rot_im = Image.new("P", (100, 100), 1)
+        pal_rot_im.putpalette([255, 0, 0, 0, 0, 255] + [0, 0, 0] * 254)
+        pal_rot_im.save(pal_rot)
+        out = tmp / "rot45-palette"
+        r = run(pal_rot, "--width", 100, "--rotate", 45, "--out", out)
+        with Image.open(out / "pal-rot.png") as rim:
+            pal_corner = rim.convert("RGB").getpixel((2, 2))
+            pal_centre = rim.convert("RGB").getpixel((50, 50))
+        check("fix: palette rotate 45 corners black, centre kept",
+              r.returncode == 0 and pal_corner == (0, 0, 0)
+              and pal_centre[2] > 200 and pal_centre[0] < 50,
+              f"corner={pal_corner} centre={pal_centre} {r.stderr}")
+        out = tmp / "rot45-lab"
+        r = run(lab, "--width", 100, "--rotate", 45, "--format", "png",
+                "--out", out)
+        with Image.open(out / "lab.png") as rim:
+            lab_corner = rim.convert("RGB").getpixel((2, 2))
+        check("fix: LAB rotate 45 corners are (near-)black",
+              r.returncode == 0 and all(c < 30 for c in lab_corner),
+              f"corner={lab_corner} {r.stderr}")
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
